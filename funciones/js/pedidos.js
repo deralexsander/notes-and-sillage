@@ -136,6 +136,13 @@ function getOrderDateInfo(order) {
   };
 }
 
+function isValidOrderDate(date) {
+  const value = String(date || "");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
 /**
  * Procesa las ventas registradas en Firestore y construye los lotes
  * de pedidos al proveedor realizados desde el 09-11-2026 en adelante.
@@ -182,7 +189,7 @@ function buildOrdersFromSales(salesList) {
       const batchDate = item.fechaPedidoProveedor || sale.fechaPedidoProveedor || saleDateStr;
 
       // Las ventas del 08-11-2026 hacia atrás ya están registradas en BASE_HISTORIAL_PEDIDOS
-      if (!batchDate || batchDate <= "2026-11-08") return;
+      if (!isValidOrderDate(batchDate) || batchDate <= "2026-11-08") return;
 
       const qty = Number(item.qty) || 1;
       const isCancelled = slug === "cancelado";
@@ -386,7 +393,7 @@ function buildOrdersFromSales(salesList) {
  * de más reciente a más antiguo por fecha.
  */
 function mergeAndSortOrders(baseOrders, liveOrders) {
-  const combined = [...baseOrders, ...liveOrders];
+  const combined = [...baseOrders, ...liveOrders].filter(order => isValidOrderDate(order.date));
   combined.sort((a, b) => {
     const dateComp = (b.date || "").localeCompare(a.date || "");
     if (dateComp !== 0) return dateComp;
