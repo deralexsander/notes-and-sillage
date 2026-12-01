@@ -601,17 +601,18 @@ function getMissingAlternativePrice(product, size) {
   return calculateItemPricing(product.code, size || "100 ml", product).unitPrice;
 }
 
-function getMissingAlternativeOptions(originalCode) {
-  const available = getAllAvailableProducts();
-  return available
-    .filter(p => String(p.code || "").trim().toUpperCase() !== String(originalCode || "").trim().toUpperCase())
-    .sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), "es"));
+function getMissingAlternativeOptions(originalSize) {
+  const size = String(originalSize || "").replace(/\s+/g, "").toLowerCase();
+  if (size === "50ml") return ["20 ml", "100 ml"];
+  if (size === "20ml") return ["50 ml", "100 ml"];
+  if (size === "100ml") return ["20 ml", "50 ml"];
+  return ["20 ml", "50 ml", "100 ml"].filter(option => option.replace(/\s+/g, "").toLowerCase() !== size);
 }
 
 function populateMissingAlternativeSelect(select, options, originalCode, preferredIndex) {
   if (!select) return;
-  select.innerHTML = options.map((p, index) =>
-    `<option value="${escapeAttr(p.code)}" ${index === preferredIndex ? "selected" : ""}>[${escapeAttr(p.code)}] ${escapeAttr(p.name)}</option>`
+  select.innerHTML = options.map((size, index) =>
+    `<option value="${escapeAttr(size)}" ${index === preferredIndex ? "selected" : ""}>${escapeAttr(size)}</option>`
   ).join("");
   updateMissingAlternativePrice(select);
 }
@@ -619,14 +620,16 @@ function populateMissingAlternativeSelect(select, options, originalCode, preferr
 function getSelectedMissingAlternative(selectId) {
   const select = document.getElementById(selectId);
   if (!select) return null;
-  const code = select.value;
-  return getAllAvailableProducts().find(p => p.code === code) || null;
+  return select.value || null;
 }
 
 function updateMissingAlternativePrice(select) {
   if (!select || !activeMissingProductItem) return;
-  const product = getAllAvailableProducts().find(p => p.code === select.value);
-  const price = getMissingAlternativePrice(product, activeMissingProductItem.size || "100 ml");
+  const product = catalogProducts.find(p =>
+    p.code === activeMissingProductItem.code ||
+    p.id === activeMissingProductItem.code
+  ) || getAllAvailableProducts().find(p => p.code === activeMissingProductItem.code);
+  const price = getMissingAlternativePrice(product, select.value || "100 ml");
   const priceEl = document.getElementById(select.id === "missingProductAlternative1" ? "missingProductAlternative1Price" : "missingProductAlternative2Price");
   if (priceEl) priceEl.textContent = formatCLP(price);
 }
@@ -647,7 +650,7 @@ function openMissingProductModal(targetItem) {
     clientEl.textContent = firstRow.clientName || "Cliente";
   }
 
-  const alternatives = getMissingAlternativeOptions(targetItem.code);
+  const alternatives = getMissingAlternativeOptions(targetItem.size);
   populateMissingAlternativeSelect(document.getElementById("missingProductAlternative1"), alternatives, targetItem.code, 0);
   populateMissingAlternativeSelect(document.getElementById("missingProductAlternative2"), alternatives, targetItem.code, 1);
 
@@ -673,16 +676,19 @@ function buildMissingProductMessage(targetItem, alt1, alt2) {
   const firstName = rawName && rawName.toLowerCase() !== "cliente" ? rawName.split(" ")[0] : "";
   const greeting = firstName ? `¡Hola ${firstName}!` : "¡Hola!";
   const size = targetItem.size || "100 ml";
-  const alt1Price = getMissingAlternativePrice(alt1, size);
-  const alt2Price = getMissingAlternativePrice(alt2, size);
+  const product = catalogProducts.find(p =>
+    p.code === targetItem.code || p.id === targetItem.code
+  ) || getAllAvailableProducts().find(p => p.code === targetItem.code);
+  const alt1Price = getMissingAlternativePrice(product, alt1);
+  const alt2Price = getMissingAlternativePrice(product, alt2);
 
   return `${greeting}
 
 Te escribimos de Notes & Sillage con mucha pena: el perfume [${targetItem.code}] ${targetItem.fragrance} (${size}) se encuentra agotado al hacer el pedido.
 
 Para que puedas elegir, tenemos estas opciones:
-1. ${alt1 ? `[${alt1.code}] ${alt1.name}` : "Primera alternativa"} (${size}) — ${formatCLP(alt1Price)}
-2. ${alt2 ? `[${alt2.code}] ${alt2.name}` : "Segunda alternativa"} (${size}) — ${formatCLP(alt2Price)}
+1. [${targetItem.code}] ${targetItem.fragrance} (${alt1 || "20 ml"}) — ${formatCLP(alt1Price)}
+2. [${targetItem.code}] ${targetItem.fragrance} (${alt2 || "50 ml"}) — ${formatCLP(alt2Price)}
 3. Cancelar el pedido
 4. Dejarlo para el próximo pedido
 
@@ -778,55 +784,42 @@ document.getElementById("btnSaveMissingProductResponse")?.addEventListener("clic
     };
 
     if (chosenAlternative) {
-      const size = r.size || "100 ml";
-      const pricing = calculateItemPricing(chosenAlternative.code, size, chosenAlternative);
-      const originalCode = r.code;
-      r.code = chosenAlternative.code;
-      r.fragrance = chosenAlternative.name;
+      const originalSize = r.size || "100 ml";
+      const product = catalogProducts.find(p =>
+        p.code === r.code || p.id === r.code
+      ) || getAllAvailableProducts().find(p => p.code === r.code);
+      const pricing = calculateItemPricing(r.code, chosenAlternative, product);
+      r.size = chosenAlternative;
       r.estado = nextStatus;
       r.precioVenta = pricing.unitPrice * r.qty;
       r.costo = pricing.unitCost * r.qty;
       r.ganancia = Math.max(0, pricing.unitProfit * r.qty);
       r.respuestaFaltante = response;
       r.fechaRespuestaFaltante = now;
-      r.alternativaFaltanteDesde = originalCode;
-      r.alternativaFaltanteCode = chosenAlternative.code;
-      r.alternativaFaltanteName = chosenAlternative.name;
+      r.alternativaFaltanteDesde = originalSize;
+      r.alternativaFaltanteSize = chosenAlternative;
 
       Object.assign(baseChanges, {
-        code: chosenAlternative.code,
-        name: chosenAlternative.name,
-        size,
+        size: chosenAlternative,
         unitPrice: pricing.unitPrice,
         unitCost: pricing.unitCost,
         unitProfit: pricing.unitProfit,
-        alternativaFaltanteCode: chosenAlternative.code,
-        alternativaFaltanteName: chosenAlternative.name,
+        alternativaFaltanteSize: chosenAlternative,
         alternativaFaltantePrecio: pricing.unitPrice,
-        alternativaFaltanteDesde: originalCode
+        alternativaFaltanteDesde: originalSize
       });
     }
 
     return {
       saleId: r.saleId,
-      code: chosenAlternative ? r.alternativaFaltanteDesde || r.code : r.code,
-      size: r.size,
+      code: r.code,
+      size: chosenAlternative ? r.alternativaFaltanteDesde || r.size : r.size,
       changes: baseChanges
     };
   });
 
-  // La opción alternativa cambió el código local antes de construir la actualización.
-  // Corregimos cada clave exacta usando el código original guardado en el cambio.
-  const safeUpdates = activeMissingProductItem.rows.map((r, index) => {
-    const update = rowUpdates[index];
-    if (chosenAlternative) {
-      update.code = update.changes?.alternativaFaltanteDesde || r.code;
-    }
-    return update;
-  });
-
   try {
-    await updateMultipleSaleRows(safeUpdates);
+    await updateMultipleSaleRows(rowUpdates);
     renderSupplierBatchModal(false);
     applyFilters();
     showToast(`Respuesta registrada: ${responseLabel} ✓`);
