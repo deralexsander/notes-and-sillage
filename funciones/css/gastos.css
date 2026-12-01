@@ -47,6 +47,10 @@
   gap: 8px;
 }
 
+.month-filter-chips {
+  display: contents;
+}
+
 .filter-chip-btn {
   display: inline-flex;
   align-items: center;

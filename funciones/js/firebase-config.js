@@ -496,15 +496,21 @@ export async function updateMultipleSaleRows(rowUpdates) {
     // Agrupar cambios por saleId para asegurar que cada documento de Firestore
     // se actualice de forma atómica y sin colisiones entre ítems de la misma venta
     const bySaleId = new Map();
-    rowUpdates.forEach(({ saleId, code, changes }) => {
+    rowUpdates.forEach(({ saleId, code, size, changes }) => {
       if (!saleId) return;
-      if (!bySaleId.has(saleId)) bySaleId.set(saleId, new Map());
-      bySaleId.get(saleId).set(code, changes || {});
+      if (!bySaleId.has(saleId)) {
+        bySaleId.set(saleId, { byExact: new Map(), byCode: new Map() });
+      }
+      const entry = bySaleId.get(saleId);
+      if (size) {
+        entry.byExact.set(`${code}___${size}`, changes || {});
+      }
+      entry.byCode.set(code, changes || {});
     });
 
     const docPromises = [];
 
-    for (const [saleId, codeChangesMap] of bySaleId.entries()) {
+    for (const [saleId, entry] of bySaleId.entries()) {
       docPromises.push((async () => {
         const docRef = doc(db, "ventas", saleId);
         const snap = await getDoc(docRef);
@@ -513,21 +519,52 @@ export async function updateMultipleSaleRows(rowUpdates) {
         const data = snap.data();
         let updatedItems = data.items;
         const rootChanges = {};
+        let touchedFinancials = false;
 
         if (Array.isArray(data.items)) {
           updatedItems = data.items.map(it => {
-            if (codeChangesMap.has(it.code)) {
-              const ch = codeChangesMap.get(it.code);
+            const exactKey = `${it.code}___${it.size}`;
+            const ch = entry.byExact.get(exactKey) || entry.byCode.get(it.code);
+            if (ch) {
+              if (ch.unitCost !== undefined || ch.unitPrice !== undefined || ch.subtotalCosto !== undefined) {
+                touchedFinancials = true;
+              }
               return { ...it, ...ch };
             }
             return it;
           });
           const allPaid = updatedItems.every(it => it.pagado === true);
           rootChanges.pagado = allPaid;
+
+          if (touchedFinancials && updatedItems.length > 0) {
+            let totalVenta = 0;
+            let totalCosto = 0;
+            let totalGanancia = 0;
+            let totalUnidades = 0;
+            updatedItems.forEach(it => {
+              const q = Number(it.qty) || 1;
+              const up = Number(it.unitPrice) || 0;
+              const uc = Number(it.unitCost) || 0;
+              const ug = typeof it.unitProfit === "number" ? it.unitProfit : Math.max(0, up - uc);
+              totalVenta += up * q;
+              totalCosto += uc * q;
+              totalGanancia += ug * q;
+              totalUnidades += q;
+            });
+            rootChanges.totales = {
+              ...(data.totales || {}),
+              totalVenta,
+              totalCosto,
+              totalGanancia,
+              totalUnidades,
+              margenPorcentaje: totalVenta > 0 ? Number(((totalGanancia / totalVenta) * 100).toFixed(1)) : 50.0
+            };
+          }
         }
 
         // Aplicar cambios que correspondan a nivel de documento raíz
-        for (const ch of codeChangesMap.values()) {
+        const allChanges = [...entry.byExact.values(), ...entry.byCode.values()];
+        for (const ch of allChanges) {
           if (ch.fechaPedidoProveedor !== undefined && !Array.isArray(data.items)) {
             rootChanges.fechaPedidoProveedor = ch.fechaPedidoProveedor;
           }
@@ -545,6 +582,9 @@ export async function updateMultipleSaleRows(rowUpdates) {
           }
           if (ch.avisoRecepcionEnviado !== undefined && !Array.isArray(data.items)) {
             rootChanges.avisoRecepcionEnviado = ch.avisoRecepcionEnviado;
+          }
+          if (ch.avisoPedidoEnviado !== undefined && !Array.isArray(data.items)) {
+            rootChanges.avisoPedidoEnviado = ch.avisoPedidoEnviado;
           }
         }
 
@@ -697,6 +737,9 @@ export async function updateFullSaleRow(saleId, oldCode, updatedData) {
           avisoRecepcionEnviado: ((it.estado || "").toLowerCase().trim() !== "recepcionado" && (estado || "").toLowerCase().trim() === "recepcionado")
             ? false
             : (it.avisoRecepcionEnviado || false),
+          avisoPedidoEnviado: ((it.estado || "").toLowerCase().trim() !== "pedido" && (estado || "").toLowerCase().trim() === "pedido")
+            ? false
+            : (it.avisoPedidoEnviado || false),
           pagado: pagado,
           confirmado: confirmado
         };
@@ -717,6 +760,7 @@ export async function updateFullSaleRow(saleId, oldCode, updatedData) {
         subtotalCosto: unitCost * qty,
         subtotalGanancia: unitProfit * qty,
         estado: estado,
+        avisoPedidoEnviado: false,
         pagado: pagado,
         confirmado: confirmado
       });
@@ -844,6 +888,7 @@ export async function updateSaleWithMultipleItems(saleId, customerData, itemsLis
         pagado: it.pagado !== false,
         confirmado: it.confirmado !== false,
         avisoRecepcionEnviado: it.avisoRecepcionEnviado || false,
+        avisoPedidoEnviado: it.avisoPedidoEnviado || false,
         ...(it.fechaPedidoProveedor ? { fechaPedidoProveedor: it.fechaPedidoProveedor } : {}),
         ...(it.idPedidoProveedor ? { idPedidoProveedor: it.idPedidoProveedor } : {}),
         ...(typeof it.montoPagado === "number" ? { montoPagado: it.montoPagado } : {}),

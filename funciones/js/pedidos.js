@@ -120,9 +120,30 @@ function getOrderDateInfo(order) {
   };
 }
 
+function isValidOrderDate(date) {
+  const value = String(date || "");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+function getSavedTuesdayBatches() {
+  const defaultBatches = ["2026-11-18", "2026-11-17"];
+  try {
+    const raw = localStorage.getItem("notes_tuesday_batches");
+    const parsed = raw ? JSON.parse(raw) : defaultBatches;
+    return new Set(Array.isArray(parsed) ? parsed : defaultBatches);
+  } catch (error) {
+    console.warn("No se pudieron leer los lotes con descuento de martes:", error);
+    return new Set(defaultBatches);
+  }
+}
+
+const tuesdayBatches = getSavedTuesdayBatches();
+
 /**
  * Procesa las ventas registradas en Firestore y construye los lotes
- * de pedidos al proveedor realizados desde el 09-11-2026 en adelante.
+ * de pedidos al proveedor realizados desde el 18-11-2026 en adelante.
  */
 function buildOrdersFromSales(salesList) {
   if (!Array.isArray(salesList) || salesList.length === 0) return [];
@@ -143,8 +164,9 @@ function buildOrdersFromSales(salesList) {
 
     items.forEach(item => {
       const slug = getStatusSlug(item.estado || sale.estado);
-      // Solo perfumes que efectivamente fueron pedidos, recepcionados o entregados
-      const isOrdered = slug === "pedido" || slug === "entregado" || slug === "recibido" || slug === "recepcionado" || slug === "encamino";
+      const hasSupplierBatch = Boolean(item.fechaPedidoProveedor || sale.fechaPedidoProveedor);
+      // Incluir cancelados solo cuando ya están asignados explícitamente a un lote.
+      const isOrdered = slug === "pedido" || slug === "entregado" || slug === "recibido" || slug === "recepcionado" || slug === "encamino" || (slug === "cancelado" && hasSupplierBatch);
       if (!isOrdered) return;
 
       // Extraer fecha original de la venta para respetar el corte histórico (<= 2026-11-17)
@@ -159,24 +181,27 @@ function buildOrdersFromSales(salesList) {
           saleDateStr = `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
         }
       }
-      if (saleDateStr && saleDateStr <= "2026-11-17") return;
+      if (saleDateStr && saleDateStr <= "2026-11-17" && !hasSupplierBatch) return;
 
       // Obtener fecha del lote o de la venta
       const batchDate = item.fechaPedidoProveedor || sale.fechaPedidoProveedor || saleDateStr;
 
       // Las ventas registradas en BASE_HISTORIAL_PEDIDOS (hasta 17-11-2026) no se duplican
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(batchDate) || batchDate <= "2026-11-17") return;
+      if (!isValidOrderDate(batchDate) || batchDate <= "2026-11-17") return;
       if (BASE_HISTORIAL_PEDIDOS.some(o => o.date === batchDate)) return;
-      const batchDateValue = new Date(`${batchDate}T00:00:00.000Z`);
-      if (Number.isNaN(batchDateValue.getTime()) || batchDateValue.toISOString().slice(0, 10) !== batchDate) return;
 
       const qty = Number(item.qty) || 1;
-      const unitCost = Number(item.unitCost) || 0;
+      const isCancelled = slug === "cancelado";
+      const unitCost = isCancelled ? 0 : (Number(item.unitCost) || 0);
       const isGift = Boolean(
-        item.isGift ||
-        unitCost === 0 ||
-        (item.name && item.name.toLowerCase().includes("[regalo]")) ||
-        (item.name && item.name.toLowerCase().includes("[puntos]"))
+        !isCancelled && (
+          item.isGift ||
+          item.esCostoCero ||
+          unitCost === 0 ||
+          (item.name && item.name.toLowerCase().includes("[regalo]")) ||
+          (item.name && item.name.toLowerCase().includes("[puntos]")) ||
+          (item.name && item.name.toLowerCase().includes("[canje]"))
+        )
       );
 
       // Normalizar formato de tamaño (ej. "50 ML")
@@ -194,8 +219,12 @@ function buildOrdersFromSales(salesList) {
         size: sizeStr,
         qty: qty,
         unitCost: isGift ? 0 : unitCost,
+        unitCostOriginal: typeof item.unitCostOriginal === "number" ? item.unitCostOriginal : undefined,
+        descuentoMartesAplicado: Boolean(item.descuentoMartesAplicado),
+        costoEspecialProveedor: Boolean(item.costoEspecialProveedor),
         subtotal: isGift ? 0 : (unitCost * qty),
         isGift: isGift,
+        isCancelled: isCancelled,
         estado: item.estado || sale.estado || "Pedido",
         batchDate: batchDate
       });
@@ -216,6 +245,7 @@ function buildOrdersFromSales(salesList) {
   const getNumCfg = (v, fb) => (v !== undefined && v !== null && v !== "" && Number.isFinite(Number(v))) ? Number(v) : fb;
   const minShipping = getNumCfg(currentBalancesConfig?.envioGratisMinimo, 120000);
   const shippingFeeAmt = getNumCfg(currentBalancesConfig?.costoEnvioFijo, 6000);
+  const discountPct = getNumCfg(currentBalancesConfig?.descuentoMartesPorcentaje, 10);
 
   // Determinar número correlativo de pedidos por mes partiendo de los base
   const baseCountByMonth = {};
@@ -247,7 +277,7 @@ function buildOrdersFromSales(salesList) {
     // Consolidar ítems del lote
     const itemsMap = {};
     bRows.forEach(r => {
-      const key = `${r.code}___${r.size}___${r.isGift ? 'GIFT' : r.unitCost}`;
+      const key = `${r.code}___${r.size}___${r.isCancelled ? 'CANCELLED' : (r.isGift ? 'GIFT' : r.unitCost)}`;
       if (!itemsMap[key]) {
         itemsMap[key] = {
           sku: r.code,
@@ -258,7 +288,8 @@ function buildOrdersFromSales(salesList) {
           unitPrice: r.unitCost,
           subtotal: 0,
           isGift: r.isGift,
-          status: r.isGift ? "Regalo ($0)" : (r.estado || "Facturado"),
+          isCancelled: r.isCancelled,
+          status: r.isCancelled ? "Cancelado" : (r.isGift ? "Regalo ($0)" : (r.estado || "Facturado")),
           clients: []
         };
       }
@@ -274,20 +305,49 @@ function buildOrdersFromSales(salesList) {
       clientsText: it.clients.join(", ")
     }));
 
-    const totalItems = items.reduce((sum, it) => sum + it.qty, 0);
+    const totalItems = items.filter(it => !it.isCancelled).reduce((sum, it) => sum + it.qty, 0);
+    const cancelledItems = items.filter(it => it.isCancelled).reduce((sum, it) => sum + it.qty, 0);
     const giftItems = items.filter(it => it.isGift).reduce((sum, it) => sum + it.qty, 0);
-    const totalCostBase = items.reduce((sum, it) => sum + it.subtotal, 0);
+    const activeRows = bRows.filter(r => !r.isCancelled);
+    const hasPerItemCostData = activeRows.some(r => r.unitCostOriginal !== undefined || r.descuentoMartesAplicado || r.costoEspecialProveedor);
+    const actualItemsCost = items.reduce((sum, it) => sum + it.subtotal, 0);
+
+    let totalCostBase = actualItemsCost;
+    let isTuesday = false;
+    let discountAmt = 0;
+    let costAfterDiscount = actualItemsCost;
+
+    if (hasPerItemCostData) {
+      totalCostBase = activeRows.reduce((sum, r) => {
+        if (r.isGift) return sum;
+        const orig = (r.unitCostOriginal !== undefined) ? r.unitCostOriginal : r.unitCost;
+        return sum + (orig * r.qty);
+      }, 0);
+      discountAmt = Math.max(0, totalCostBase - actualItemsCost);
+      costAfterDiscount = actualItemsCost;
+      isTuesday = bRows.some(r => r.descuentoMartesAplicado) || discountAmt > 0;
+    } else {
+      // Calcular descuento de martes (editable mediante checkbox de usuario en lotes antiguos)
+      isTuesday = tuesdayBatches.has(dateStr);
+      discountAmt = isTuesday ? Math.round(totalCostBase * (discountPct / 100)) : 0;
+      costAfterDiscount = totalCostBase - discountAmt;
+    }
 
     // Calcular flete
-    const hasFreeShipping = totalCostBase >= minShipping;
-    const shippingFee = (totalCostBase > 0 && !hasFreeShipping) ? shippingFeeAmt : 0;
-    const totalPaid = totalCostBase + shippingFee;
+    const hasFreeShipping = costAfterDiscount >= minShipping;
+    const shippingFee = (costAfterDiscount > 0 && !hasFreeShipping) ? shippingFeeAmt : 0;
+    const totalPaid = costAfterDiscount + shippingFee;
 
     // Notas explicativas
     const notesArr = [];
+    if (discountAmt > 0) {
+      notesArr.push(hasPerItemCostData
+        ? `Descuento proveedor aplicado (-$${discountAmt.toLocaleString("es-CL")})`
+        : `Descuento Martes -${discountPct}% (-$${discountAmt.toLocaleString("es-CL")})`);
+    }
     if (shippingFee > 0) {
       notesArr.push(`Flete: +$${shippingFee.toLocaleString("es-CL")} (compra menor a $${minShipping.toLocaleString("es-CL")})`);
-    } else if (totalCostBase > 0) {
+    } else if (costAfterDiscount > 0) {
       notesArr.push("Envío gratis alcanzado ✓");
     }
     notesArr.push("Pedido generado y sincronizado automáticamente desde Planilla de Ventas");
@@ -305,8 +365,13 @@ function buildOrdersFromSales(salesList) {
       method: "Planilla de Ventas / Proveedor",
       totalPaid: totalPaid,
       totalItems: totalItems,
+      cancelledItems: cancelledItems,
       giftItems: giftItems,
       totalCostBase: totalCostBase,
+      discountAmt: discountAmt,
+      discountPct: discountPct,
+      isTuesdayDiscountActive: isTuesday,
+      isPerItemCosted: hasPerItemCostData,
       shippingFee: shippingFee,
       hasFreeShipping: hasFreeShipping,
       status: "Pedido / Facturado",
@@ -326,7 +391,7 @@ function buildOrdersFromSales(salesList) {
  * de más reciente a más antiguo por fecha.
  */
 function mergeAndSortOrders(baseOrders, liveOrders) {
-  const combined = [...baseOrders, ...liveOrders];
+  const combined = [...baseOrders, ...liveOrders].filter(order => isValidOrderDate(order.date));
   combined.sort((a, b) => {
     const dateComp = (b.date || "").localeCompare(a.date || "");
     if (dateComp !== 0) return dateComp;
@@ -500,12 +565,16 @@ function renderOrdersView() {
       const totalBase = order.totalCostBase !== undefined
         ? order.totalCostBase
         : (order.items || []).reduce((sum, it) => sum + (it.isGift ? 0 : (it.subtotal || 0)), 0);
+      const discountAmt = order.discountAmt || 0;
+      const isTue = Boolean(order.isTuesdayDiscountActive);
       const shippingFee = order.shippingFee || 0;
       const totalPaid = order.totalPaid;
+      const batchKey = order.date || order.id;
 
       const tableRowsHtml = order.items.map((item, itemIdx) => {
         let statusClass = "status-facturado";
         if (item.isGift) statusClass = "status-regalo";
+        else if (item.isCancelled) statusClass = "status-cancelado";
         else if (item.status.includes("Sin Stock")) statusClass = "status-sinstock";
         else if (item.status.includes("Faltante")) statusClass = "status-faltante";
 
@@ -550,7 +619,7 @@ function renderOrdersView() {
           </div>
           <div class="order-header-right">
             <div class="order-summary-pills">
-              <span class="order-items-counter">${order.totalItems} un.${order.giftItems > 0 ? ` (${order.giftItems} regalo)` : ''}</span>
+              <span class="order-items-counter">${order.totalItems} un.${order.giftItems > 0 ? ` (${order.giftItems} regalo)` : ''}${order.cancelledItems > 0 ? ` (${order.cancelledItems} cancelados)` : ''}</span>
               <span class="order-price-val">$${totalPaid.toLocaleString("es-CL")}</span>
             </div>
             <div class="accordion-chevron-icon" title="Expandir / Contraer">
@@ -564,6 +633,27 @@ function renderOrdersView() {
             <div class="order-breakdown-item">
               <span class="breakdown-label">Base</span>
               <span class="breakdown-val">${formatCLP(totalBase)}</span>
+            </div>
+            <div class="order-breakdown-item">
+              <span class="breakdown-label">Descuento</span>
+              <div class="breakdown-tuesday-wrap">
+                ${(order.isLiveOrder && !order.isPerItemCosted) ? `
+                  <label class="check-tuesday-label ${isTue ? 'is-active' : ''}" style="cursor: pointer;" title="Activar/desactivar descuento del 10% de proveedor">
+                    <input type="checkbox" class="check-tuesday-toggle" data-batch-key="${batchKey}" ${isTue ? 'checked' : ''}>
+                    <i data-lucide="${isTue ? 'check' : 'tag'}" style="width: 12px; height: 12px;"></i>
+                    <span>10%</span>
+                  </label>
+                ` : ''}
+                ${(order.isLiveOrder && order.isPerItemCosted && discountAmt > 0) ? `
+                  <span class="check-tuesday-label is-active" title="Descuento aplicado por producto desde Planilla de Ventas">
+                    <i data-lucide="check" style="width: 12px; height: 12px;"></i>
+                    <span>Desc.</span>
+                  </span>
+                ` : ''}
+                <span class="breakdown-val breakdown-discount ${discountAmt > 0 ? 'has-discount' : ''}">
+                  ${discountAmt > 0 ? `-${formatCLP(discountAmt)}` : '$0'}
+                </span>
+              </div>
             </div>
             <div class="order-breakdown-item">
               <span class="breakdown-label">Flete / Envío</span>

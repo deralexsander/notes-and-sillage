@@ -80,7 +80,7 @@ const INITIAL_MONTHLY_SETTINGS = {
 // Estado local
 let movements = [];
 let monthlySettings = {};
-let currentMonthFilter = "2026-11"; // Mes actual por defecto
+let currentMonthFilter = getCurrentMonthKey();
 let currentTypeFilter = "ALL";
 let searchQuery = "";
 let salesRows = [];
@@ -90,6 +90,57 @@ let balancesConfig = { ...DEFAULT_BALANCES_CONFIG };
 function formatCLP(val) {
   const num = Math.round(Number(val) || 0);
   return `$${num.toLocaleString("es-CL")}`;
+}
+
+function getCurrentMonthKey() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+}
+
+function getCurrentDateKey() {
+  const now = new Date();
+  const monthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+  return `${monthKey}-${String(now.getDate()).padStart(2, "0")}`;
+}
+
+function getMonthLabel(monthKey) {
+  const [year, month] = monthKey.split("-").map(Number);
+  const monthName = new Date(year, month - 1, 1).toLocaleDateString("es-CL", { month: "long" });
+  return `${monthName.charAt(0).toUpperCase()}${monthName.slice(1)} ${year}`;
+}
+
+function renderMonthFilters() {
+  const container = document.getElementById("monthFilterChips");
+  if (!container) return;
+
+  const monthKeys = new Set([getCurrentMonthKey(), ...Object.keys(monthlySettings)]);
+  movements.forEach(movement => {
+    const monthKey = movement.mes || (movement.fecha || "").slice(0, 7);
+    if (/^\d{4}-\d{2}$/.test(monthKey)) monthKeys.add(monthKey);
+  });
+
+  const lastSaleByMonth = getLastSaleByMonth();
+  salesRows.forEach(sale => {
+    const saleMonth = getSaleMonthKey(sale);
+    if (!saleMonth) return;
+    monthKeys.add(saleMonth);
+    if (lastSaleByMonth.get(saleMonth)?.sale === sale) {
+      monthKeys.add(getNextMonthKey(saleMonth));
+    }
+  });
+
+  const sortedMonths = Array.from(monthKeys).sort((a, b) => b.localeCompare(a));
+  container.innerHTML = `
+    ${sortedMonths.map(monthKey => `
+      <button type="button" class="filter-chip-btn ${currentMonthFilter === monthKey ? "active" : ""}" data-month="${monthKey}">
+        <i data-lucide="calendar" style="width: 14px; height: 14px;"></i> ${escapeHtml(getMonthLabel(monthKey))}
+      </button>
+    `).join("")}
+    <button type="button" class="filter-chip-btn ${currentMonthFilter === "ALL" ? "active" : ""}" data-month="ALL">
+      <i data-lucide="layers" style="width: 14px; height: 14px;"></i> Histórico Completo
+    </button>
+  `;
+  if (window.lucide) window.lucide.createIcons();
 }
 
 // Inicializar almacenamiento local
@@ -313,14 +364,6 @@ function getLineSaleAmount(line) {
   return (getFiniteNumber(line.unitPrice) || 0) * quantity;
 }
 
-function getLineSupplierCost(line) {
-  const subtotalCost = getFiniteNumber(line.subtotalCosto ?? line.subtotalCost ?? line.costo);
-  if (subtotalCost !== null) return subtotalCost;
-
-  const quantity = getFiniteNumber(line.qty) || 1;
-  return (getFiniteNumber(line.unitCost) || 0) * quantity;
-}
-
 function isProfitEligibleLine(line) {
   return line.pagado === true;
 }
@@ -329,6 +372,25 @@ function isSupplierOrderPlacedLine(line) {
   const status = String(line.estado || "").toLowerCase().trim();
   return ["pedido", "entregado", "recib", "recep", "camino", "despach", "enviado", "solicit", "comprad"]
     .some(statusPart => status.includes(statusPart));
+}
+
+function getLinePendingBalance(line) {
+  const saleAmount = getLineSaleAmount(line);
+  if (
+    String(line.estado || "").toLowerCase().trim() !== "entregado" ||
+    line.pagado === true ||
+    saleAmount <= 0
+  ) {
+    return 0;
+  }
+
+  const pendingBalance = getFiniteNumber(line.saldoPendiente);
+  if (pendingBalance !== null) return Math.max(0, pendingBalance);
+
+  const paidAmount = getFiniteNumber(line.montoPagado);
+  return paidAmount !== null
+    ? Math.max(0, saleAmount - paidAmount)
+    : saleAmount;
 }
 
 function getLineProfit(line) {
@@ -360,12 +422,10 @@ function getMonthlySalesSummary(monthKey) {
         const batchKey = line.fechaPedidoProveedor || line.saleId;
         if (isSupplierOrderPlacedLine(line) && batchKey) {
           if (!result.supplierBatches.has(batchKey)) {
-            result.supplierBatches.set(batchKey, { hasUnpaidLine: false, sales: 0, baseCost: 0 });
+            result.supplierBatches.set(batchKey, { pendingBalance: 0 });
           }
           const batch = result.supplierBatches.get(batchKey);
-          batch.sales += getLineSaleAmount(line);
-          batch.baseCost += getLineSupplierCost(line);
-          if (line.pagado !== true) batch.hasUnpaidLine = true;
+          batch.pendingBalance += getLinePendingBalance(line);
         }
       }
 
@@ -382,13 +442,9 @@ function getMonthlySalesSummary(monthKey) {
     supplierBatches: new Map()
   });
 
-  for (const [batchKey, batch] of summary.supplierBatches) {
-    if (!batch.hasUnpaidLine) continue;
-    const minShipping = getFiniteNumber(balancesConfig.envioGratisMinimo) ?? 120000;
-    const shippingFee = batch.baseCost > 0 && batch.baseCost < minShipping
-      ? (getFiniteNumber(balancesConfig.costoEnvioFijo) ?? 6000)
-      : 0;
-    summary.outstandingAmount += batch.sales - batch.baseCost - shippingFee;
+  for (const batch of summary.supplierBatches.values()) {
+    if (batch.pendingBalance <= 0) continue;
+    summary.outstandingAmount += batch.pendingBalance;
     summary.ordersWithBalance += 1;
   }
 
@@ -551,8 +607,13 @@ function getTypeBadge(type) {
 
 // Renderizado de la UI
 function renderUI() {
+  renderMonthFilters();
+
   const balance = calculatePeriodBalance();
   const salesSummary = getMonthlySalesSummary(currentMonthFilter);
+  const outstandingOrdersSummary = currentMonthFilter === "ALL"
+    ? salesSummary
+    : getMonthlySalesSummary("ALL");
 
   // 1. Barra de Métricas Superiores
   const kpiBaseProfit = document.getElementById("kpiBaseProfit");
@@ -580,13 +641,13 @@ function renderUI() {
   const outstandingOrdersValue = document.getElementById("monthlyOutstandingOrdersValue");
   const outstandingOrdersDescription = document.getElementById("monthlyOutstandingOrdersDescription");
   if (outstandingOrdersValue) {
-    outstandingOrdersValue.textContent = formatCLP(salesSummary.outstandingAmount);
+    outstandingOrdersValue.textContent = formatCLP(outstandingOrdersSummary.outstandingAmount);
   }
   if (outstandingOrdersDescription) {
-    const orderLabel = salesSummary.ordersWithBalance === 1 ? "pedido de proveedor" : "pedidos de proveedor";
-    outstandingOrdersDescription.textContent = salesSummary.ordersWithBalance > 0
-      ? `${salesSummary.ordersWithBalance} ${orderLabel} con al menos una venta impaga. Se excluyen perfumes aún no pedidos.`
-      : "No hay pedidos de proveedor con ventas impagas en este período.";
+    const orderLabel = outstandingOrdersSummary.ordersWithBalance === 1 ? "pedido de proveedor" : "pedidos de proveedor";
+    outstandingOrdersDescription.textContent = outstandingOrdersSummary.ordersWithBalance > 0
+      ? `${outstandingOrdersSummary.ordersWithBalance} ${orderLabel} con al menos una venta entregada con saldo pendiente en todos los períodos.`
+      : "No hay pedidos de proveedor con ventas entregadas con saldo pendiente.";
   }
 
   const partnerBaseShare = document.getElementById("partnerBaseShare");
@@ -642,12 +703,8 @@ function renderUI() {
   if (periodTitleEl) {
     if (currentMonthFilter === "ALL") {
       periodTitleEl.textContent = "Balance Consolidado Global (Todos los Períodos)";
-    } else if (currentMonthFilter === "2026-11") {
-      periodTitleEl.textContent = "Balance y Cierre de Noviembre 2026";
-    } else if (currentMonthFilter === "2026-10") {
-      periodTitleEl.textContent = "Balance y Cierre de Octubre 2026";
     } else {
-      periodTitleEl.textContent = `Balance y Cierre de ${currentMonthFilter}`;
+      periodTitleEl.textContent = `Balance y Cierre de ${getMonthLabel(currentMonthFilter)}`;
     }
   }
 
@@ -750,22 +807,23 @@ function openMovementModal(movToEdit = null) {
   if (movToEdit) {
     if (modalMovementTitle) modalMovementTitle.textContent = "Editar Movimiento o Gasto";
     inputMovId.value = movToEdit.id;
-    inputMovFecha.value = movToEdit.fecha || new Date().toISOString().split("T")[0];
+    inputMovFecha.value = movToEdit.fecha || getCurrentDateKey();
     selectMovTipo.value = movToEdit.tipo || "retiro";
     inputMovConcepto.value = movToEdit.concepto || "";
     inputMovPersona.value = movToEdit.persona || "";
     inputMovMonto.value = movToEdit.monto || "";
-    inputMovMes.value = movToEdit.mes || currentMonthFilter !== "ALL" ? currentMonthFilter : "2026-11";
+    inputMovMes.value = movToEdit.mes || (movToEdit.fecha || "").slice(0, 7) || getCurrentMonthKey();
     inputMovNotas.value = movToEdit.notas || "";
   } else {
     if (modalMovementTitle) modalMovementTitle.textContent = "Registrar Nuevo Movimiento o Gasto";
+    const targetMonth = currentMonthFilter === "ALL" ? getCurrentMonthKey() : currentMonthFilter;
     inputMovId.value = "";
-    inputMovFecha.value = new Date().toISOString().split("T")[0];
+    inputMovFecha.value = targetMonth === getCurrentMonthKey() ? getCurrentDateKey() : `${targetMonth}-01`;
     selectMovTipo.value = "retiro";
     inputMovConcepto.value = "";
     inputMovPersona.value = "";
     inputMovMonto.value = "";
-    inputMovMes.value = currentMonthFilter !== "ALL" ? currentMonthFilter : "2026-11";
+    inputMovMes.value = targetMonth;
     inputMovNotas.value = "";
   }
 
@@ -784,7 +842,7 @@ if (formMovement) {
     e.preventDefault();
 
     const id = inputMovId.value || `mov-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`;
-    const fecha = inputMovFecha.value || new Date().toISOString().split("T")[0];
+    const fecha = inputMovFecha.value || getCurrentDateKey();
     const tipo = selectMovTipo.value;
     const concepto = inputMovConcepto.value.trim();
     const persona = inputMovPersona.value.trim();
@@ -845,12 +903,12 @@ const autoProfitPreviewVal = document.getElementById("autoProfitPreviewVal");
 function openBaseProfitModal() {
   if (!modalBaseProfit) return;
 
-  const targetMonth = currentMonthFilter === "ALL" ? "2026-11" : currentMonthFilter;
+  const targetMonth = currentMonthFilter === "ALL" ? getCurrentMonthKey() : currentMonthFilter;
   const currentSetting = monthlySettings[targetMonth] || { mode: "auto", manualProfit: 0, notes: "" };
   const autoVal = getSalesProfitForMonth(targetMonth);
 
   if (modalBaseProfitPeriodLabel) {
-    modalBaseProfitPeriodLabel.textContent = targetMonth;
+    modalBaseProfitPeriodLabel.textContent = getMonthLabel(targetMonth);
   }
 
   if (autoProfitPreviewVal) {
@@ -881,7 +939,7 @@ if (formBaseProfit) {
   formBaseProfit.addEventListener("submit", e => {
     e.preventDefault();
 
-    const targetMonth = currentMonthFilter === "ALL" ? "2026-11" : currentMonthFilter;
+    const targetMonth = currentMonthFilter === "ALL" ? getCurrentMonthKey() : currentMonthFilter;
     const isManual = radioModeManual && radioModeManual.checked;
     const manualVal = Math.round(Number(inputManualProfit.value) || 0);
     const notes = inputBaseNotes ? inputBaseNotes.value.trim() : "";
@@ -903,7 +961,7 @@ if (formBaseProfit) {
 // ==========================================================================
 function copyWhatsAppSummary() {
   const balance = calculatePeriodBalance();
-  const monthName = currentMonthFilter === "ALL" ? "HISTÓRICO GLOBAL" : currentMonthFilter;
+  const monthName = currentMonthFilter === "ALL" ? "HISTÓRICO GLOBAL" : getMonthLabel(currentMonthFilter);
 
   const currentMovs = getFilteredMovements();
   let movsText = "";
@@ -986,23 +1044,22 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   // Chips de selección de mes
-  const monthChips = document.querySelectorAll(".filter-chip-btn[data-month]");
+  const monthFilterChips = document.getElementById("monthFilterChips");
   const inputCustomMonth = document.getElementById("inputCustomMonth");
 
-  monthChips.forEach(chip => {
-    chip.addEventListener("click", () => {
-      monthChips.forEach(c => c.classList.remove("active"));
-      chip.classList.add("active");
+  if (monthFilterChips) {
+    monthFilterChips.addEventListener("click", event => {
+      const chip = event.target.closest(".filter-chip-btn[data-month]");
+      if (!chip || !monthFilterChips.contains(chip)) return;
       currentMonthFilter = chip.dataset.month;
       if (inputCustomMonth) inputCustomMonth.value = "";
       renderUI();
     });
-  });
+  }
 
   if (inputCustomMonth) {
     inputCustomMonth.addEventListener("change", e => {
       if (e.target.value) {
-        monthChips.forEach(c => c.classList.remove("active"));
         currentMonthFilter = e.target.value;
         renderUI();
       }

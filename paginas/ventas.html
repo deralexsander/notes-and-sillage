@@ -11,7 +11,7 @@
   <meta property="og:image" content="https://notes.cl/docs/imagenes/imagenes%20promocional/logo-notes-and-sillage-hd.webp">
   <link rel="icon" type="image/x-icon" href="../docs/imagenes/imagenes promocional/favicon.ico">
   <link rel="icon" type="image/webp" href="../docs/imagenes/imagenes promocional/logo-notes-and-sillage-hd.webp">
-  <link rel="stylesheet" href="../funciones/css/ventas.css?v=20261126_remove_history_adjustment">
+  <link rel="stylesheet" href="../funciones/css/ventas.css?v=20261201_order_notice">
   <script>
     (function() {
       try {
@@ -52,9 +52,8 @@
         <a href="pedidos.html" class="btn-secondary btn-header-icon" title="Pedidos Proveedor">
           <i data-lucide="package" aria-hidden="true"></i>
         </a>
-        <button type="button" id="btnNewManualSale" class="btn-primary btn-create-order-header" title="Crear pedido de cliente">
+        <button type="button" id="btnNewManualSale" class="btn-primary btn-header-icon" title="Crear pedido de cliente" aria-label="Crear pedido de cliente">
           <i data-lucide="clipboard-plus" aria-hidden="true"></i>
-          <span>Crear pedido</span>
         </button>
         <button type="button" id="btnOpenSettingsModal" class="btn-secondary btn-header-icon" title="Ajustes, Configuración y Salir">
           <i data-lucide="settings" aria-hidden="true"></i>
@@ -498,7 +497,7 @@
 
   <!-- Modal Resumen y Pasar Pedido al Proveedor -->
   <div id="modalSupplierBatch" class="modal-overlay" hidden>
-    <div class="modal-content modal-batch-content" style="max-width: 580px; width: 95%;">
+    <div class="modal-content modal-batch-content" style="max-width: 740px; width: 96%;">
       <div class="modal-header">
         <div style="display: flex; align-items: center; gap: 10px;">
           <span class="supplier-status-icon ordered-icon"><i data-lucide="package-plus"></i></span>
@@ -508,7 +507,7 @@
       </div>
       <div class="modal-batch-body" style="padding: 12px 0;">
         <p style="font-size: 0.86rem; color: var(--text-muted); margin-bottom: 12px; line-height: 1.4;">
-          Resumen consolidado de perfumes pendientes. Pasa a <strong style="color: #ea580c;">Carrito</strong> cada perfume a medida que lo agregues en el proveedor. Al finalizar, se guardará como nuevo pedido en el historial en modo <strong style="color: var(--gold-primary);">Pedido</strong>.
+          Resumen consolidado de perfumes pendientes. Pasa a <strong style="color: #ea580c;">Carrito</strong> cada perfume a medida que lo agregues en el proveedor. Puedes editar el costo unitario si algún perfume tiene un descuento mayor; los regalos/canjes ($0) aparecen separados. Los cancelados también se asocian al lote al finalizar, se cuentan aparte y no suman al total proveedor.
         </p>
 
         <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap;">
@@ -528,10 +527,18 @@
           </div>
         </div>
 
+        <!-- Opción Descuento Martes en el modal -->
+        <div style="margin-bottom: 12px; padding: 8px 12px; background: rgba(147, 51, 234, 0.08); border: 1px solid rgba(147, 51, 234, 0.25); border-radius: var(--radius-sm); display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
+          <label class="checkbox-label" style="display: flex; align-items: center; gap: 6px; font-size: 0.82rem; font-weight: 700; cursor: pointer; margin: 0; color: #9333ea;">
+            <input type="checkbox" id="batchModalTuesdayDiscount" checked>
+            <span id="batchModalTuesdayLabel">¿Pedido en Martes? (Aplica descuento del 10% del proveedor)</span>
+          </label>
+          <span id="batchModalDiscountBadge" style="font-size: 0.72rem; font-weight: 700; color: #9333ea; background: rgba(147, 51, 234, 0.15); padding: 2px 7px; border-radius: 4px;">-10% proveedor</span>
+        </div>
         <!-- Barra de contadores -->
         <div class="batch-summary-stats-bar">
           <div class="batch-stat-item">
-            <span class="stat-label">Total Perfumes:</span>
+            <span class="stat-label">Por pedir:</span>
             <span id="batchModalTotalUnits" class="stat-value">0 un.</span>
           </div>
           <div class="batch-stat-divider"></div>
@@ -544,6 +551,16 @@
             <span class="stat-label">Pendientes:</span>
             <span id="batchModalPendingUnits" class="stat-value highlight-pending">0 un.</span>
           </div>
+          <div class="batch-stat-divider"></div>
+          <div class="batch-stat-item">
+            <span class="stat-label">Cancelados:</span>
+            <span id="batchModalCancelledUnits" class="stat-value highlight-cancelled">0 un.</span>
+          </div>
+          <div class="batch-stat-divider"></div>
+          <div class="batch-stat-item" title="Costo estimado a pagar al proveedor por los ítems en carrito (o total pendientes si no hay ítems en carrito)">
+            <span class="stat-label" id="batchModalTotalCostLabel">Total Prov.:</span>
+            <span id="batchModalTotalCost" class="stat-value" style="color: var(--gold-primary);">$0</span>
+          </div>
         </div>
 
         <!-- Cabecera de la lista de resumen -->
@@ -551,7 +568,8 @@
           <span class="batch-col-code">Código</span>
           <span class="batch-col-name">Perfume</span>
           <span class="batch-col-size">Formato</span>
-          <span class="batch-col-qty">Cantidad</span>
+          <span class="batch-col-qty">Cant.</span>
+          <span class="batch-col-cost">Costo Unit.</span>
           <span class="batch-col-action">Estado</span>
         </div>
 
@@ -560,10 +578,61 @@
           <!-- Filas de perfumes generadas dinámicamente -->
         </div>
       </div>
-      <div style="display: flex; justify-content: flex-end; gap: 10px; border-top: 1px solid var(--border-color); padding-top: 14px; margin-top: 10px;">
-        <button type="button" class="btn-secondary" data-action="close-batch-modal">Cancelar</button>
-        <button type="button" class="btn-primary btn-batch-finalize" id="btnConfirmSupplierBatch">
-          <i data-lucide="check" aria-hidden="true"></i> <span id="btnConfirmBatchText">Finalizar</span>
+      <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; border-top: 1px solid var(--border-color); padding-top: 14px; margin-top: 10px; flex-wrap: wrap;">
+        <span id="batchModalShippingNote" style="font-size: 0.78rem; color: var(--text-muted);"></span>
+        <div style="display: flex; gap: 10px; margin-left: auto;">
+          <button type="button" class="btn-secondary" data-action="close-batch-modal">Cancelar</button>
+          <button type="button" class="btn-primary btn-batch-finalize" id="btnConfirmSupplierBatch">
+            <i data-lucide="check" aria-hidden="true"></i> <span id="btnConfirmBatchText">Finalizar</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Gestión de faltantes y aviso por WhatsApp -->
+  <div id="modalMissingProduct" class="modal-overlay" hidden>
+    <div class="modal-content missing-product-modal" style="max-width: 620px; width: 95%;">
+      <div class="modal-header">
+        <div style="display: flex; align-items: center; gap: 10px;">
+          <span class="missing-product-icon"><i data-lucide="message-circle"></i></span>
+          <h3 style="margin: 0;">Consulta al cliente por WhatsApp</h3>
+        </div>
+        <button type="button" class="modal-close" data-action="close-missing-product-modal">&times;</button>
+      </div>
+      <div class="modal-body missing-product-body">
+        <div class="missing-product-summary">
+          <div><span class="missing-product-label">Perfume agotado</span><strong id="missingProductOriginal">-</strong></div>
+          <div><span class="missing-product-label">Cliente</span><strong id="missingProductClient">-</strong></div>
+        </div>
+        <div class="missing-product-alternatives">
+          <div class="missing-product-field">
+            <label for="missingProductAlternative1">Alternativa 1</label>
+            <select id="missingProductAlternative1"></select>
+            <strong id="missingProductAlternative1Price" class="missing-product-price">$0</strong>
+          </div>
+          <div class="missing-product-field">
+            <label for="missingProductAlternative2">Alternativa 2</label>
+            <select id="missingProductAlternative2"></select>
+            <strong id="missingProductAlternative2Price" class="missing-product-price">$0</strong>
+          </div>
+        </div>
+        <fieldset class="missing-product-options">
+          <legend>Respuesta del cliente</legend>
+          <label><input type="radio" name="missingProductResponse" value="alternative1"> Comprar alternativa 1</label>
+          <label><input type="radio" name="missingProductResponse" value="alternative2"> Comprar alternativa 2</label>
+          <label><input type="radio" name="missingProductResponse" value="cancel"> Cancelar el pedido</label>
+          <label><input type="radio" name="missingProductResponse" value="next"> Dejarlo para el próximo pedido</label>
+        </fieldset>
+        <p class="missing-product-note">Si el cliente no responde, el perfume seguirá marcado como <strong>Faltante</strong> para el próximo pedido.</p>
+      </div>
+      <div class="missing-product-footer">
+        <button type="button" class="btn-secondary" data-action="close-missing-product-modal">Cerrar</button>
+        <button type="button" class="btn-primary" id="btnSaveMissingProductResponse">
+          <i data-lucide="check" aria-hidden="true"></i><span>Guardar respuesta</span>
+        </button>
+        <button type="button" class="btn-primary" id="btnSendMissingProductWhatsApp">
+          <i data-lucide="message-circle" aria-hidden="true"></i><span>Enviar por WhatsApp</span>
         </button>
       </div>
     </div>
@@ -874,8 +943,8 @@
   </script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
   <script src="../funciones/js/pedidos-data.js?v=20261108_01"></script>
-  <script type="module" src="../funciones/js/firebase-config.js?v=20261126_catalog_pricing_sync"></script>
-  <script type="module" src="../funciones/js/settings-modal.js?v=20261126_no_tuesday_discount"></script>
-  <script type="module" src="../funciones/js/ventas.js?v=20261126_remove_selected_adjustments"></script>
+  <script type="module" src="../funciones/js/firebase-config.js?v=20261201_order_notice"></script>
+  <script type="module" src="../funciones/js/settings-modal.js?v=20261201_main_into_dev"></script>
+  <script type="module" src="../funciones/js/ventas.js?v=20261201_order_notice"></script>
 </body>
 </html>

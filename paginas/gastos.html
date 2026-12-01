@@ -96,7 +96,7 @@
 
     <section class="monthly-outstanding-card" aria-live="polite">
       <div>
-        <h2>Ganancia de pedidos con pago pendiente</h2>
+        <h2>Ganancia faltante</h2>
         <p id="monthlyOutstandingOrdersDescription">Calculando saldos pendientes...</p>
       </div>
       <strong id="monthlyOutstandingOrdersValue">$0</strong>
@@ -106,15 +106,7 @@
     <section class="gastos-toolbar">
       <div class="month-filter-group">
         <span style="font-size: 0.82rem; font-weight: 700; color: var(--text-muted); margin-right: 4px;">Período:</span>
-        <button type="button" class="filter-chip-btn active" data-month="2026-11">
-          <i data-lucide="calendar" style="width: 14px; height: 14px;"></i> Noviembre 2026
-        </button>
-        <button type="button" class="filter-chip-btn" data-month="2026-10">
-          <i data-lucide="calendar" style="width: 14px; height: 14px;"></i> Octubre 2026
-        </button>
-        <button type="button" class="filter-chip-btn" data-month="ALL">
-          <i data-lucide="layers" style="width: 14px; height: 14px;"></i> Histórico Completo
-        </button>
+        <div id="monthFilterChips" class="month-filter-chips"></div>
         <div class="custom-month-picker-wrap">
           <span>Otro mes:</span>
           <input type="month" id="inputCustomMonth" title="Seleccionar otro mes">
@@ -366,7 +358,7 @@
       </div>
       <form id="formBaseProfit">
         <p style="font-size: 0.84rem; color: var(--text-muted); margin-bottom: 14px; line-height: 1.4;">
-          Configura cómo quieres calcular la Ganancia Inicial para el período <strong id="modalBaseProfitPeriodLabel" style="color: var(--gold-primary);">2026-11</strong>. Puedes usar el cálculo automático de ventas o escribir un monto fijo manual si las ganancias anteriores aún no están definidas.
+          Configura cómo quieres calcular la Ganancia Inicial para el período <strong id="modalBaseProfitPeriodLabel" style="color: var(--gold-primary);">Mes actual</strong>. Puedes usar el cálculo automático de ventas o escribir un monto fijo manual si las ganancias anteriores aún no están definidas.
         </p>
 
         <div style="background: var(--bg-secondary); padding: 12px; border-radius: var(--radius-sm); border: 1px solid var(--border-color); margin-bottom: 14px;">

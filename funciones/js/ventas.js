@@ -21,13 +21,14 @@ import {
   saveGasto,
   deleteGasto,
   DEFAULT_BALANCES_CONFIG
-} from "./firebase-config.js";
+} from "./firebase-config.js?v=20261201_order_notice";
 
 let allSaleRows = [];
 let catalogProducts = [];
 let modalMode = "new"; // "new" | "edit"
 let currentEditSaleId = null;
 let currentEditCode = null;
+let activeMissingProductItem = null;
 
 const isSupplierGroupingEnabled = true;
 try {
@@ -82,6 +83,168 @@ function persistCollapsedBatches() {
 }
 
 const collapsedSupplierBatches = getSavedCollapsedBatches();
+
+// Control de lotes con Descuento de Proveedor los Martes (10%)
+function getSavedTuesdayBatches() {
+  try {
+    const raw = localStorage.getItem("notes_tuesday_batches");
+    return new Set(raw ? JSON.parse(raw) : ["2026-11-18", "2026-11-17"]);
+  } catch (e) {
+    return new Set(["2026-11-18", "2026-11-17"]);
+  }
+}
+
+function persistTuesdayBatches() {
+  try {
+    localStorage.setItem("notes_tuesday_batches", JSON.stringify([...tuesdayBatches]));
+  } catch (e) {}
+}
+
+const tuesdayBatches = getSavedTuesdayBatches();
+
+// Control de descuento de Martes y overrides temporales en PENDIENTES (sin modificar catálogo ni ventas pasadas/futuras)
+function getLocalTodayStr() {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function isTodayTuesday() {
+  return new Date().getDay() === 2;
+}
+
+function isPendingTuesdayDiscountActive() {
+  const today = getLocalTodayStr();
+  try {
+    const raw = localStorage.getItem("notes_pending_tuesday_mode");
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.date === today && typeof parsed.active === "boolean") {
+        return parsed.active;
+      }
+    }
+  } catch (e) {}
+  return isTodayTuesday();
+}
+
+function setPendingTuesdayDiscountActive(active) {
+  try {
+    localStorage.setItem("notes_pending_tuesday_mode", JSON.stringify({
+      date: getLocalTodayStr(),
+      active: Boolean(active)
+    }));
+  } catch (e) {}
+}
+
+function makePendingCostKey(saleId, code, size) {
+  return `${saleId || ""}___${code || ""}___${size || ""}`;
+}
+
+function loadPendingCustomCostsMap() {
+  const today = getLocalTodayStr();
+  try {
+    const raw = localStorage.getItem("notes_pending_custom_costs");
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return {};
+    const cleaned = {};
+    Object.entries(parsed).forEach(([k, v]) => {
+      if (v && v.date === today && typeof v.unitCost === "number") {
+        cleaned[k] = v;
+      }
+    });
+    return cleaned;
+  } catch (e) {
+    return {};
+  }
+}
+
+function savePendingCustomCostsMap(mapObj) {
+  try {
+    localStorage.setItem("notes_pending_custom_costs", JSON.stringify(mapObj));
+  } catch (e) {}
+}
+
+function getPendingCustomCost(saleId, code, size) {
+  const mapObj = loadPendingCustomCostsMap();
+  const exact = mapObj[makePendingCostKey(saleId, code, size)];
+  if (exact && typeof exact.unitCost === "number") return exact.unitCost;
+  const legacy = mapObj[makePendingCostKey(saleId, code, "")];
+  return (legacy && typeof legacy.unitCost === "number") ? legacy.unitCost : null;
+}
+
+function setPendingCustomCost(saleId, code, size, unitCost) {
+  const mapObj = loadPendingCustomCostsMap();
+  mapObj[makePendingCostKey(saleId, code, size)] = {
+    unitCost: Math.max(0, Math.round(Number(unitCost) || 0)),
+    date: getLocalTodayStr()
+  };
+  savePendingCustomCostsMap(mapObj);
+}
+
+function clearPendingCustomCost(saleId, code, size) {
+  const mapObj = loadPendingCustomCostsMap();
+  delete mapObj[makePendingCostKey(saleId, code, size)];
+  delete mapObj[makePendingCostKey(saleId, code, "")];
+  savePendingCustomCostsMap(mapObj);
+}
+
+function isRowSupplierGiftOrCanje(row, effectiveUnitCost = null) {
+  const nameLower = String(row.fragrance || row.name || "").toLowerCase();
+  if (effectiveUnitCost !== null) {
+    return effectiveUnitCost === 0;
+  }
+  return Boolean(
+    row.esCostoCero ||
+    Number(row.costo) === 0 ||
+    nameLower.includes("[regalo]") ||
+    nameLower.includes("[puntos]") ||
+    nameLower.includes("[canje]")
+  );
+}
+
+function getEffectivePendingFinancials(row, forceTuesday = null) {
+  const qty = Math.max(1, Number(row.qty) || 1);
+  const baseUnitCost = Math.round((Number(row.costo) || 0) / qty);
+  const saleTotal = Number(row.precioVenta) || 0;
+  const discountPct = getNumericConfigValue(currentBalancesConfig?.descuentoMartesPorcentaje, 10);
+  const tuesdayActive = (forceTuesday !== null) ? Boolean(forceTuesday) : isPendingTuesdayDiscountActive();
+
+  const customUnitCost = getPendingCustomCost(row.saleId, row.code, row.size);
+  const hasCustomCost = customUnitCost !== null;
+
+  let effectiveUnitCost = baseUnitCost;
+  let costSource = "normal";
+
+  if (hasCustomCost) {
+    effectiveUnitCost = customUnitCost;
+    costSource = effectiveUnitCost === 0 ? "gift" : "custom";
+  } else if (baseUnitCost === 0 || isRowSupplierGiftOrCanje(row)) {
+    effectiveUnitCost = 0;
+    costSource = "gift";
+  } else if (tuesdayActive) {
+    effectiveUnitCost = Math.round(baseUnitCost * (1 - discountPct / 100));
+    costSource = "tuesday";
+  }
+
+  const effectiveCosto = effectiveUnitCost * qty;
+  const effectiveGanancia = Math.max(0, saleTotal - effectiveCosto);
+
+  return {
+    qty,
+    baseUnitCost,
+    baseCosto: baseUnitCost * qty,
+    effectiveUnitCost,
+    effectiveCosto,
+    effectiveGanancia,
+    costSource,
+    hasCustomCost,
+    tuesdayActive,
+    discountPct
+  };
+}
 
 // Definición exacta de los 6 Pedidos Proveedor Históricos de PEDIDOS.TXT
 const HISTORICAL_SUPPLIER_BATCHES = [
@@ -190,8 +353,21 @@ function getSupplierBatchTitle(dateStr) {
 // Resuelve de manera exacta a qué lote de proveedor pertenece cada fila de venta
 function resolveSupplierBatch(row) {
   const slug = getStatusSlug(row.estado);
-  if (slug === "pendiente" || slug === "encarrito" || slug === "faltante") {
+  const hasSupplierBatch = Boolean(row.fechaPedidoProveedor || row.idPedidoProveedor);
+  if (
+    slug === "pendiente" || slug === "encarrito" || slug === "faltante" ||
+    (slug === "cancelado" && !hasSupplierBatch)
+  ) {
     return { isPending: true, batchKey: "PENDIENTE", title: "PENDIENTES" };
+  }
+  if (slug === "cancelado" && row.fechaPedidoProveedor) {
+    const assignedDate = row.fechaPedidoProveedor;
+    const histMatch = HISTORICAL_SUPPLIER_BATCHES.find(b => b.key === assignedDate);
+    return {
+      isPending: false,
+      batchKey: histMatch ? histMatch.key : assignedDate,
+      title: histMatch ? histMatch.title : getSupplierBatchTitle(assignedDate)
+    };
   }
 
   // "ANTERIOR" es una etiqueta heredada, no un lote; asignar esas ventas por su fecha real.
@@ -394,7 +570,7 @@ function buildPaymentReminderText(row, unpaidList) {
     const qtyStr = (target.qty && target.qty > 1) ? ` x${target.qty}` : "";
     const perfumeInfo = target.fragrance ? `• ${codeStr}${target.fragrance}${sizeStr}${qtyStr}` : "• Tu pedido de perfume";
 
-    return `¡Hola ${firstName}! 👋🌸 Te saludamos de Notes & Sillage.
+    return `¡Hola ${firstName}! Te saludamos de Notes & Sillage.
 
 Te escribimos con mucho agrado respecto a tu pedido entregado:
 ${perfumeInfo}
@@ -402,14 +578,14 @@ ${perfumeInfo}
 El total pendiente de transferencia es: ${totalStr}
 
 Puedes transferir directamente a los siguientes datos de cuenta:
-🏦 Banco / Billetera: ${bank.banco}
-📋 Tipo de cuenta: ${bank.tipoCuenta}
-🔢 N° de cuenta: ${bank.numeroCuenta}
-👤 Titular: ${bank.titular}
-🆔 RUT: ${bank.rut}
-📧 Correo: ${bank.email}
+Banco / Billetera: ${bank.banco}
+Tipo de cuenta: ${bank.tipoCuenta}
+N° de cuenta: ${bank.numeroCuenta}
+Titular: ${bank.titular}
+RUT: ${bank.rut}
+Correo: ${bank.email}
 
-Una vez realizada la transferencia, por favor envíanos el comprobante por este medio. ¡Muchas gracias por tu preferencia y que disfrutes muchísimo tu perfume! ✨`;
+Una vez realizada la transferencia, por favor envíanos el comprobante por este medio. ¡Muchas gracias por tu preferencia y que disfrutes muchísimo tu perfume!`;
   }
 
   // Si hay 2 o más pedidos sin pagar: resumen agrupado y total acumulado
@@ -429,7 +605,7 @@ Una vez realizada la transferencia, por favor envíanos el comprobante por este 
     ? `${unpaidOrders.length} pedidos (${totalUnits} perfumes)`
     : `${unpaidOrders.length} pedidos`;
 
-  return `¡Hola ${firstName}! 👋🌸 Te saludamos de Notes & Sillage.
+  return `¡Hola ${firstName}! Te saludamos de Notes & Sillage.
 
 Te escribimos con mucho agrado respecto a tus pedidos entregados pendientes de pago (${countLabel}):
 ${linesList}
@@ -437,14 +613,14 @@ ${linesList}
 El total acumulado a transferir es: ${totalStr}
 
 Puedes transferir directamente a los siguientes datos de cuenta:
-🏦 Banco / Billetera: ${bank.banco}
-📋 Tipo de cuenta: ${bank.tipoCuenta}
-🔢 N° de cuenta: ${bank.numeroCuenta}
-👤 Titular: ${bank.titular}
-🆔 RUT: ${bank.rut}
-📧 Correo: ${bank.email}
+Banco / Billetera: ${bank.banco}
+Tipo de cuenta: ${bank.tipoCuenta}
+N° de cuenta: ${bank.numeroCuenta}
+Titular: ${bank.titular}
+RUT: ${bank.rut}
+Correo: ${bank.email}
 
-Una vez realizada la transferencia, por favor envíanos el comprobante por este medio. ¡Muchas gracias por tu preferencia y que disfrutes muchísimo tus perfumes! ✨`;
+Una vez realizada la transferencia, por favor envíanos el comprobante por este medio. ¡Muchas gracias por tu preferencia y que disfrutes muchísimo tus perfumes!`;
 }
 
 function formatWaDigits(phone) {
@@ -456,6 +632,239 @@ function formatWaDigits(phone) {
   if (digits.length === 8) return "569" + digits;
   return digits;
 }
+
+function getMissingAlternativePrice(product, size) {
+  if (!product) return 0;
+  return calculateItemPricing(product.code, size || "100 ml", product).unitPrice;
+}
+
+function getMissingAlternativeOptions(originalSize) {
+  const size = String(originalSize || "").replace(/\s+/g, "").toLowerCase();
+  if (size === "50ml") return ["20 ml", "100 ml"];
+  if (size === "20ml") return ["50 ml", "100 ml"];
+  if (size === "100ml") return ["20 ml", "50 ml"];
+  return ["20 ml", "50 ml", "100 ml"].filter(option => option.replace(/\s+/g, "").toLowerCase() !== size);
+}
+
+function populateMissingAlternativeSelect(select, options, originalCode, preferredIndex) {
+  if (!select) return;
+  select.innerHTML = options.map((size, index) =>
+    `<option value="${escapeAttr(size)}" ${index === preferredIndex ? "selected" : ""}>${escapeAttr(size)}</option>`
+  ).join("");
+  updateMissingAlternativePrice(select);
+}
+
+function getSelectedMissingAlternative(selectId) {
+  const select = document.getElementById(selectId);
+  if (!select) return null;
+  return select.value || null;
+}
+
+function updateMissingAlternativePrice(select) {
+  if (!select || !activeMissingProductItem) return;
+  const product = catalogProducts.find(p =>
+    p.code === activeMissingProductItem.code ||
+    p.id === activeMissingProductItem.code
+  ) || getAllAvailableProducts().find(p => p.code === activeMissingProductItem.code);
+  const price = getMissingAlternativePrice(product, select.value || "100 ml");
+  const priceEl = document.getElementById(select.id === "missingProductAlternative1" ? "missingProductAlternative1Price" : "missingProductAlternative2Price");
+  if (priceEl) priceEl.textContent = formatCLP(price);
+}
+
+function openMissingProductModal(targetItem) {
+  if (!targetItem) return;
+  activeMissingProductItem = targetItem;
+
+  const modal = document.getElementById("modalMissingProduct");
+  const originalEl = document.getElementById("missingProductOriginal");
+  const clientEl = document.getElementById("missingProductClient");
+  const firstRow = targetItem.rows[0] || {};
+
+  if (originalEl) {
+    originalEl.textContent = `[${targetItem.code}] ${targetItem.fragrance} (${targetItem.size || "100 ml"})`;
+  }
+  if (clientEl) {
+    clientEl.textContent = firstRow.clientName || "Cliente";
+  }
+
+  const alternatives = getMissingAlternativeOptions(targetItem.size);
+  populateMissingAlternativeSelect(document.getElementById("missingProductAlternative1"), alternatives, targetItem.code, 0);
+  populateMissingAlternativeSelect(document.getElementById("missingProductAlternative2"), alternatives, targetItem.code, 1);
+
+  document.querySelectorAll('input[name="missingProductResponse"]').forEach(radio => {
+    radio.checked = false;
+  });
+
+  if (modal) {
+    modal.hidden = false;
+  }
+  ensureLucideIconsReady();
+}
+
+function closeMissingProductModal() {
+  const modal = document.getElementById("modalMissingProduct");
+  if (modal) modal.hidden = true;
+  activeMissingProductItem = null;
+}
+
+function buildMissingProductMessage(targetItem, alt1, alt2) {
+  const firstRow = targetItem.rows[0] || {};
+  const rawName = String(firstRow.clientName || "").trim();
+  const firstName = rawName && rawName.toLowerCase() !== "cliente" ? rawName.split(" ")[0] : "";
+  const greeting = firstName ? `¡Hola ${firstName}!` : "¡Hola!";
+  const size = targetItem.size || "100 ml";
+  const product = catalogProducts.find(p =>
+    p.code === targetItem.code || p.id === targetItem.code
+  ) || getAllAvailableProducts().find(p => p.code === targetItem.code);
+  const alt1Price = getMissingAlternativePrice(product, alt1);
+  const alt2Price = getMissingAlternativePrice(product, alt2);
+
+  return `${greeting}
+
+Te escribimos de Notes & Sillage con mucha pena: el perfume [${targetItem.code}] ${targetItem.fragrance} (${size}) se encuentra agotado al hacer el pedido.
+
+Para que puedas elegir, tenemos estas opciones:
+1. [${targetItem.code}] ${targetItem.fragrance} (${alt1 || "20 ml"}) — ${formatCLP(alt1Price)}
+2. [${targetItem.code}] ${targetItem.fragrance} (${alt2 || "50 ml"}) — ${formatCLP(alt2Price)}
+3. Cancelar el pedido
+4. Dejarlo para el próximo pedido
+
+Responde con 1, 2, 3 o 4. Si no recibimos respuesta, el perfume quedará automáticamente marcado como Faltante para el próximo pedido.
+
+Gracias por tu preferencia`;
+}
+
+["missingProductAlternative1", "missingProductAlternative2"].forEach(id => {
+  const select = document.getElementById(id);
+  if (select) {
+    select.addEventListener("change", () => updateMissingAlternativePrice(select));
+  }
+});
+
+document.addEventListener("click", event => {
+  if (event.target.closest('[data-action="close-missing-product-modal"]')) {
+    closeMissingProductModal();
+  }
+});
+
+document.getElementById("btnSendMissingProductWhatsApp")?.addEventListener("click", async () => {
+  if (!activeMissingProductItem) return;
+  const firstRow = activeMissingProductItem.rows[0];
+  const phone = firstRow?.clientPhone || "";
+  const waDigits = formatWaDigits(phone);
+  if (!waDigits) {
+    showToast("Este pedido no tiene un teléfono de WhatsApp registrado");
+    return;
+  }
+
+  const alt1 = getSelectedMissingAlternative("missingProductAlternative1");
+  const alt2 = getSelectedMissingAlternative("missingProductAlternative2");
+  const message = buildMissingProductMessage(activeMissingProductItem, alt1, alt2);
+  const url = `https://wa.me/${waDigits}?text=${encodeURIComponent(message)}`;
+
+  const now = new Date().toISOString();
+  activeMissingProductItem.rows.forEach(r => {
+    r.avisoFaltanteEnviado = true;
+    r.fechaAvisoFaltante = now;
+  });
+
+  await updateMultipleSaleRows(activeMissingProductItem.rows.map(r => ({
+    saleId: r.saleId,
+    code: r.code,
+    size: r.size,
+    changes: {
+      estado: "Faltante",
+      avisoFaltanteEnviado: true,
+      fechaAvisoFaltante: now
+    }
+  }))).catch(console.warn);
+
+  window.open(url, "_blank", "noopener,noreferrer");
+  showToast("Consulta enviada o abierta en WhatsApp ✓");
+});
+
+document.getElementById("btnSaveMissingProductResponse")?.addEventListener("click", async () => {
+  if (!activeMissingProductItem) return;
+  const selected = document.querySelector('input[name="missingProductResponse"]:checked');
+  if (!selected) {
+    showToast("Selecciona la respuesta del cliente");
+    return;
+  }
+
+  const alt1 = getSelectedMissingAlternative("missingProductAlternative1");
+  const alt2 = getSelectedMissingAlternative("missingProductAlternative2");
+  const response = selected.value;
+  const now = new Date().toISOString();
+  let responseLabel = "Dejar para próximo pedido";
+  let nextStatus = "Faltante";
+  let chosenAlternative = null;
+
+  if (response === "alternative1") {
+    responseLabel = "Comprar alternativa 1";
+    nextStatus = "Pendiente";
+    chosenAlternative = alt1;
+  } else if (response === "alternative2") {
+    responseLabel = "Comprar alternativa 2";
+    nextStatus = "Pendiente";
+    chosenAlternative = alt2;
+  } else if (response === "cancel") {
+    responseLabel = "Pedido cancelado";
+    nextStatus = "Cancelado";
+  }
+
+  const rowUpdates = activeMissingProductItem.rows.map(r => {
+    const baseChanges = {
+      estado: nextStatus,
+      respuestaFaltante: response,
+      respuestaFaltanteTexto: responseLabel,
+      fechaRespuestaFaltante: now
+    };
+
+    if (chosenAlternative) {
+      const originalSize = r.size || "100 ml";
+      const product = catalogProducts.find(p =>
+        p.code === r.code || p.id === r.code
+      ) || getAllAvailableProducts().find(p => p.code === r.code);
+      const pricing = calculateItemPricing(r.code, chosenAlternative, product);
+      r.size = chosenAlternative;
+      r.estado = nextStatus;
+      r.precioVenta = pricing.unitPrice * r.qty;
+      r.costo = pricing.unitCost * r.qty;
+      r.ganancia = Math.max(0, pricing.unitProfit * r.qty);
+      r.respuestaFaltante = response;
+      r.fechaRespuestaFaltante = now;
+      r.alternativaFaltanteDesde = originalSize;
+      r.alternativaFaltanteSize = chosenAlternative;
+
+      Object.assign(baseChanges, {
+        size: chosenAlternative,
+        unitPrice: pricing.unitPrice,
+        unitCost: pricing.unitCost,
+        unitProfit: pricing.unitProfit,
+        alternativaFaltanteSize: chosenAlternative,
+        alternativaFaltantePrecio: pricing.unitPrice,
+        alternativaFaltanteDesde: originalSize
+      });
+    }
+
+    return {
+      saleId: r.saleId,
+      code: r.code,
+      size: chosenAlternative ? r.alternativaFaltanteDesde || r.size : r.size,
+      changes: baseChanges
+    };
+  });
+
+  try {
+    await updateMultipleSaleRows(rowUpdates);
+    renderSupplierBatchModal(false);
+    applyFilters();
+    showToast(`Respuesta registrada: ${responseLabel} ✓`);
+    closeMissingProductModal();
+  } catch (err) {
+    alert("Error al guardar la respuesta del faltante: " + err.message);
+  }
+});
 
 // Obtener todas las líneas de pedidos recepcionados del mismo cliente
 function getCustomerReceivedOrders(targetRow) {
@@ -496,13 +905,42 @@ function getCustomerReceivedOrders(targetRow) {
   return uniqueMatches;
 }
 
+function getCustomerOrderedOrders(targetRow) {
+  if (!targetRow) return [];
+  const pool = Array.isArray(allSaleRows) && allSaleRows.length > 0 ? allSaleRows : [targetRow];
+  let matches = pool.filter(r =>
+    getStatusSlug(r.estado) === "pedido" && isSameCustomer(r, targetRow)
+  );
+
+  if (matches.length === 0 && getStatusSlug(targetRow.estado) === "pedido") {
+    matches = [targetRow];
+  }
+
+  if (targetRow.isFused && Array.isArray(targetRow.items)) {
+    targetRow.items.forEach(item => {
+      if (getStatusSlug(item.estado) === "pedido" &&
+        !matches.some(match => match.saleId === item.saleId && match.code === item.code)) {
+        matches.push({ ...targetRow, ...item });
+      }
+    });
+  }
+
+  const seen = new Set();
+  return matches.filter(item => {
+    const key = `${item.saleId || ""}_${item.code || ""}_${item.fragrance || ""}_${item.size || ""}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 // Construir texto de notificación de pedido recepcionado para WhatsApp
 function buildReceivedOrderMessage(row, receivedList) {
   const rawName = (row.clientName || "").trim();
   const firstName = (rawName && rawName.toLowerCase() !== "cliente") ? rawName.split(" ")[0] : "";
   const greeting = firstName
-    ? `¡Hola ${firstName}! 👋🌸 Te saludamos de Notes & Sillage.`
-    : `¡Hola! 👋🌸 Te saludamos de Notes & Sillage.`;
+    ? `¡Hola ${firstName}! Te saludamos de Notes & Sillage.`
+    : `¡Hola! Te saludamos de Notes & Sillage.`;
 
   const list = (receivedList && receivedList.length > 0) ? receivedList : getCustomerReceivedOrders(row);
 
@@ -518,7 +956,7 @@ function buildReceivedOrderMessage(row, receivedList) {
 Te escribimos con mucho agrado para informarte que tu pedido ya está recepcionado:
 ${perfumeInfo}
 
-En el transcurso de la semana nos pondremos en contacto contigo para su entrega. ¡Muchas gracias por tu preferencia! ✨`;
+En el transcurso de la semana nos pondremos en contacto contigo para su entrega. ¡Muchas gracias por tu preferencia!`;
   }
 
   // Si hay 2 o más pedidos recepcionados del cliente: detalle agrupado
@@ -534,7 +972,30 @@ En el transcurso de la semana nos pondremos en contacto contigo para su entrega.
 Te escribimos con mucho agrado para informarte que tus pedidos ya están recepcionados:
 ${linesList}
 
-En el transcurso de la semana nos pondremos en contacto contigo para su entrega. ¡Muchas gracias por tu preferencia! ✨`;
+En el transcurso de la semana nos pondremos en contacto contigo para su entrega. ¡Muchas gracias por tu preferencia!`;
+}
+
+function buildOrderedOrderMessage(row, orderedList) {
+  const rawName = (row.clientName || "").trim();
+  const firstName = (rawName && rawName.toLowerCase() !== "cliente") ? rawName.split(" ")[0] : "";
+  const greeting = firstName
+    ? `¡Hola ${firstName}! Te saludamos de Notes & Sillage.`
+    : `¡Hola! Te saludamos de Notes & Sillage.`;
+  const list = (orderedList && orderedList.length > 0) ? orderedList : getCustomerOrderedOrders(row);
+  const linesList = list.map(item => {
+    const codeStr = (item.code && item.code !== "-") ? `[${item.code}] ` : "";
+    const sizeStr = item.size ? ` (${item.size})` : "";
+    const qtyStr = (item.qty && item.qty > 1) ? ` x${item.qty}` : "";
+    return `• ${codeStr}${item.fragrance || "Perfume solicitado"}${sizeStr}${qtyStr}`;
+  }).join("\n");
+  const orderLabel = list.length > 1 ? "Tus pedidos ya fueron solicitados" : "Tu pedido ya fue solicitado";
+
+  return `${greeting}
+
+${orderLabel} exitosamente al proveedor. Este es el resumen:
+${linesList || "• Tu perfume solicitado"}
+
+Te mantendremos al tanto cuando lo tengamos en recepción. ¡Muchas gracias por tu preferencia!`;
 }
 
 // Verificar y guardar si ya se envió el aviso de recepción
@@ -572,6 +1033,40 @@ function setItemReceivedNoticeSent(item, sent = true) {
   }
 }
 
+function isItemOrderNoticeSent(item) {
+  if (!item) return false;
+  if (typeof item.avisoPedidoEnviado === "boolean") return item.avisoPedidoEnviado;
+  if (item.saleId && item.code) {
+    const key = `notes_wa_ordered_sent_${item.saleId}_${item.code}`;
+    try {
+      if (localStorage.getItem(key) === "true") return true;
+    } catch (e) {}
+  }
+  return false;
+}
+
+function setItemOrderNoticeSent(item, sent = true) {
+  if (!item) return;
+  item.avisoPedidoEnviado = sent;
+  if (Array.isArray(allSaleRows)) {
+    allSaleRows.forEach(row => {
+      if (item.saleId && item.code && row.saleId === item.saleId && row.code === item.code) {
+        row.avisoPedidoEnviado = sent;
+      }
+    });
+  }
+  if (item.saleId && item.code) {
+    const key = `notes_wa_ordered_sent_${item.saleId}_${item.code}`;
+    try {
+      if (sent) {
+        localStorage.setItem(key, "true");
+      } else {
+        localStorage.removeItem(key);
+      }
+    } catch (e) {}
+  }
+}
+
 function isRowReceivedNoticeSent(row) {
   if (!row) return false;
   if (Array.isArray(row.items) && row.items.length > 0) {
@@ -585,6 +1080,15 @@ function isRowReceivedNoticeSent(row) {
     return custReceived.every(it => isItemReceivedNoticeSent(it));
   }
   return isItemReceivedNoticeSent(row);
+}
+
+function isRowOrderNoticeSent(row) {
+  if (!row) return false;
+  const customerOrders = getCustomerOrderedOrders(row);
+  if (customerOrders.length > 0) {
+    return customerOrders.every(item => isItemOrderNoticeSent(item));
+  }
+  return isItemOrderNoticeSent(row);
 }
 
 function renderPhoneCell(phone, row) {
@@ -655,7 +1159,30 @@ function renderPhoneCell(phone, row) {
     }
   }
 
-  // 3. Caso Normal (Enlace estándar de WhatsApp)
+  // 3. Caso Pedido al proveedor (Naranjo si el aviso está pendiente, Verde si ya se envió)
+  const isOrdered = row && (statusSlug === "pedido" ||
+    (Array.isArray(row.items) && row.items.some(item => getStatusSlug(item.estado) === "pedido")));
+  if (isOrdered) {
+    const orderedOrders = getCustomerOrderedOrders(row);
+    const noticeText = buildOrderedOrderMessage(row, orderedOrders);
+    const waUrl = `https://wa.me/${waDigits}?text=${encodeURIComponent(noticeText)}`;
+    const isSent = isRowOrderNoticeSent(row);
+    const fusionAttr = row.fusionKey ? `data-fusion-key="${escapeAttr(row.fusionKey)}"` : "";
+    const phoneAttr = `data-phone="${escapeAttr(phone)}"`;
+    const saleIdAttr = row.saleId ? `data-sale-id="${escapeAttr(row.saleId)}"` : "";
+    const codeAttr = row.code ? `data-code="${escapeAttr(row.code)}"` : "";
+    const orderCount = orderedOrders.length || 1;
+    const orderLabel = orderCount > 1 ? `${orderCount} pedidos solicitados al proveedor` : "pedido solicitado al proveedor";
+
+    return `
+      <a href="${waUrl}" target="_blank" rel="noopener noreferrer" class="phone-link phone-order-${isSent ? "green" : "orange"}" data-action="send-wa-ordered" ${saleIdAttr} ${codeAttr} ${fusionAttr} ${phoneAttr} title="${isSent ? "Aviso de pedido ya enviado" : `Enviar aviso por WhatsApp: ${orderLabel}`} (${shortDisplay})">
+        <i data-lucide="${isSent ? "check-check" : "message-circle"}" aria-hidden="true"></i>
+        <span>${shortDisplay}</span>
+      </a>
+    `;
+  }
+
+  // 4. Caso Normal (Enlace estándar de WhatsApp)
   const waUrl = `https://wa.me/${waDigits}`;
   return `
     <a href="${waUrl}" target="_blank" rel="noopener noreferrer" class="phone-link" title="Abrir WhatsApp con ${phone}">
@@ -884,12 +1411,20 @@ async function loadSales() {
           ganancia: subtotalGanancia,
           estado: item.estado || estadoGeneral,
           avisoRecepcionEnviado: Boolean(item.avisoRecepcionEnviado === true || isItemReceivedNoticeSent({ saleId: sale.id, code: item.code })),
+          avisoPedidoEnviado: typeof item.avisoPedidoEnviado === "boolean"
+            ? item.avisoPedidoEnviado
+            : isItemOrderNoticeSent({ saleId: sale.id, code: item.code }),
           pagado: (typeof item.pagado === "boolean" ? item.pagado : pagadoGeneral) || (typeof item.montoPagado === "number" && item.montoPagado >= subtotalVenta && subtotalVenta > 0),
           montoPagado: typeof item.montoPagado === "number" ? item.montoPagado : ((typeof item.pagado === "boolean" ? item.pagado : pagadoGeneral) ? subtotalVenta : 0),
           saldoPendiente: typeof item.saldoPendiente === "number" ? item.saldoPendiente : Math.max(0, subtotalVenta - (typeof item.montoPagado === "number" ? item.montoPagado : ((typeof item.pagado === "boolean" ? item.pagado : pagadoGeneral) ? subtotalVenta : 0))),
           confirmado: typeof item.confirmado === "boolean" ? item.confirmado : confirmadoGeneral,
           fechaPedidoProveedor: item.fechaPedidoProveedor || sale.fechaPedidoProveedor || null,
-          idPedidoProveedor: item.idPedidoProveedor || sale.idPedidoProveedor || null
+          idPedidoProveedor: item.idPedidoProveedor || sale.idPedidoProveedor || null,
+          esCostoCero: Boolean(item.esCostoCero || unitCost === 0),
+          esRegaloCliente: Boolean(item.esRegaloCliente || unitPrice === 0),
+          unitCostOriginal: typeof item.unitCostOriginal === "number" ? item.unitCostOriginal : undefined,
+          descuentoMartesAplicado: Boolean(item.descuentoMartesAplicado),
+          costoEspecialProveedor: Boolean(item.costoEspecialProveedor)
         });
         if (item.avisoRecepcionEnviado === true) {
           setItemReceivedNoticeSent({ saleId: sale.id, code: item.code }, true);
@@ -1244,47 +1779,12 @@ function fuseRowsByCustomer(rowsList, batchKey = "") {
   });
 
   const result = [];
+  const isPendingGroup = batchKey === "PENDIENTE";
 
-  order.forEach(fusionKey => {
-    const items = groupsMap.get(fusionKey);
-    if (items.length === 1) {
-      const r = items[0];
-      const isSolo = fusionKey.startsWith("solo_");
-      const fKey = isSolo ? `${r.saleId}__${r.code}` : fusionKey;
-      const fusedObj = {
-        ...r,
-        isFused: false,
-        fusionKey: fKey,
-        items: [r],
-        products: [{
-          code: r.code,
-          fragrance: r.fragrance,
-          size: r.size,
-          qty: r.qty,
-          precioVenta: r.precioVenta,
-          costo: r.costo,
-          ganancia: r.ganancia,
-          estado: r.estado,
-          avisoRecepcionEnviado: r.avisoRecepcionEnviado,
-          pagado: r.pagado,
-          montoPagado: r.montoPagado,
-          saldoPendiente: r.saldoPendiente
-        }]
-      };
-      result.push(fusedObj);
-      activeFusedRowsMap.set(fKey, fusedObj);
-      activeFusedRowsMap.set(`${r.saleId}__${r.code}`, fusedObj);
-    } else {
-      const primary = items[0];
-      const totalQty = items.reduce((sum, it) => sum + (Number(it.qty) || 1), 0);
-      const totalVenta = items.reduce((sum, it) => sum + (Number(it.precioVenta) || 0), 0);
-      const totalCosto = items.reduce((sum, it) => sum + (Number(it.costo) || 0), 0);
-      const totalGanancia = items.reduce((sum, it) => sum + (Number(it.ganancia) || 0), 0);
-      const totalMontoPagado = items.reduce((sum, it) => sum + (Number(it.montoPagado) || 0), 0);
-      const totalSaldoPendiente = Math.max(0, totalVenta - totalMontoPagado);
-      const isAllPaid = (totalMontoPagado >= totalVenta && totalVenta > 0) || items.every(it => it.pagado);
-
-      const products = items.map(it => ({
+  const mapItemForBatch = (it) => {
+    if (!isPendingGroup) {
+      return {
+        saleId: it.saleId,
         code: it.code,
         fragrance: it.fragrance,
         size: it.size,
@@ -1296,15 +1796,75 @@ function fuseRowsByCustomer(rowsList, batchKey = "") {
         avisoRecepcionEnviado: it.avisoRecepcionEnviado,
         pagado: it.pagado,
         montoPagado: it.montoPagado,
-        saldoPendiente: it.saldoPendiente
-      }));
+        saldoPendiente: it.saldoPendiente,
+        descuentoMartesAplicado: it.descuentoMartesAplicado,
+        costoEspecialProveedor: it.costoEspecialProveedor
+      };
+    }
+    const eff = getEffectivePendingFinancials(it);
+    return {
+      saleId: it.saleId,
+      code: it.code,
+      fragrance: it.fragrance,
+      size: it.size,
+      qty: it.qty,
+      precioVenta: it.precioVenta,
+      costo: eff.effectiveCosto,
+      costoBase: eff.baseCosto,
+      baseUnitCost: eff.baseUnitCost,
+      unitCostEffective: eff.effectiveUnitCost,
+      costSource: eff.costSource,
+      discountPct: eff.discountPct,
+      ganancia: eff.effectiveGanancia,
+      estado: it.estado,
+      avisoRecepcionEnviado: it.avisoRecepcionEnviado,
+      pagado: it.pagado,
+      montoPagado: it.montoPagado,
+      saldoPendiente: it.saldoPendiente
+    };
+  };
+
+  order.forEach(fusionKey => {
+    const items = groupsMap.get(fusionKey);
+    const mappedProducts = items.map(mapItemForBatch);
+
+    if (items.length === 1) {
+      const r = items[0];
+      const mp = mappedProducts[0];
+      const isSolo = fusionKey.startsWith("solo_");
+      const fKey = isSolo ? `${r.saleId}__${r.code}` : fusionKey;
+      const fusedObj = {
+        ...r,
+        costo: mp.costo,
+        ganancia: mp.ganancia,
+        costSource: mp.costSource,
+        baseUnitCost: mp.baseUnitCost,
+        unitCostEffective: mp.unitCostEffective,
+        discountPct: mp.discountPct,
+        isFused: false,
+        fusionKey: fKey,
+        items: [r],
+        products: mappedProducts
+      };
+      result.push(fusedObj);
+      activeFusedRowsMap.set(fKey, fusedObj);
+      activeFusedRowsMap.set(`${r.saleId}__${r.code}`, fusedObj);
+    } else {
+      const primary = items[0];
+      const totalQty = mappedProducts.reduce((sum, it) => sum + (Number(it.qty) || 1), 0);
+      const totalVenta = mappedProducts.reduce((sum, it) => sum + (Number(it.precioVenta) || 0), 0);
+      const totalCosto = mappedProducts.reduce((sum, it) => sum + (Number(it.costo) || 0), 0);
+      const totalGanancia = mappedProducts.reduce((sum, it) => sum + (Number(it.ganancia) || 0), 0);
+      const totalMontoPagado = items.reduce((sum, it) => sum + (Number(it.montoPagado) || 0), 0);
+      const totalSaldoPendiente = Math.max(0, totalVenta - totalMontoPagado);
+      const isAllPaid = (totalMontoPagado >= totalVenta && totalVenta > 0) || items.every(it => it.pagado);
 
       const fusedObj = {
         ...primary,
         isFused: true,
         fusionKey: fusionKey,
         items: items,
-        products: products,
+        products: mappedProducts,
         qty: totalQty,
         precioVenta: totalVenta,
         costo: totalCosto,
@@ -1327,18 +1887,54 @@ function fuseRowsByCustomer(rowsList, batchKey = "") {
   return result;
 }
 
+function renderPendingProductCostHtml(p, fallbackSaleId) {
+  const sId = p.saleId || fallbackSaleId || "";
+  const qty = Math.max(1, Number(p.qty) || 1);
+  const unitCost = typeof p.unitCostEffective === "number"
+    ? p.unitCostEffective
+    : Math.round((Number(p.costo) || 0) / qty);
+  const baseTotal = (p.baseUnitCost || 0) * qty;
+
+  let valueHtml = p.costo === 0
+    ? '<span class="badge-zero-cost" title="Sin costo para nosotros (Canje de puntos o regalo del proveedor)">$0 (Canje)</span>'
+    : `<span>${formatCLP(p.costo)}</span>`;
+
+  let badgeHtml = "";
+  if (p.costSource === "tuesday") {
+    badgeHtml = `<span class="badge-tuesday-discount" title="Costo normal: ${formatCLP(baseTotal)} (-${p.discountPct || 10}% Martes)">-${p.discountPct || 10}%</span>`;
+  } else if (p.costSource === "custom") {
+    badgeHtml = `<span class="badge-custom-cost" title="Costo normal: ${formatCLP(baseTotal)} (Editado para este pedido)">Editado</span>`;
+  }
+
+  return `
+    <div class="pending-cost-cell-wrap" data-sale-id="${escapeAttr(sId)}" data-code="${escapeAttr(p.code)}" data-size="${escapeAttr(p.size)}">
+      <button type="button" class="pending-cost-edit-btn" data-action="edit-pending-cost" data-sale-id="${escapeAttr(sId)}" data-code="${escapeAttr(p.code)}" data-size="${escapeAttr(p.size)}" data-current-unit-cost="${unitCost}" title="Clic para modificar costo unitario en Pendientes">
+        ${valueHtml}
+        ${badgeHtml}
+        <i data-lucide="pencil" style="width: 11px; height: 11px; opacity: 0.5;"></i>
+      </button>
+      ${p.costSource === "custom" ? `<button type="button" class="btn-inline-cost-action" data-action="reset-pending-cost" data-sale-id="${escapeAttr(sId)}" data-code="${escapeAttr(p.code)}" data-size="${escapeAttr(p.size)}" title="Restablecer costo automático">↺</button>` : ''}
+    </div>
+  `;
+}
+
 // Helper para renderizar una fila individual
 function renderTableRow(row, rowNum, isPending) {
   const statusSlug = getVisibleStatusSlug(row.estado);
   const hasAbono = !row.pagado && (row.montoPagado > 0) && (row.montoPagado < row.precioVenta);
   const products = row.products && row.products.length > 0 ? row.products : [{
+    saleId: row.saleId,
     code: row.code,
     fragrance: row.fragrance,
     size: row.size,
     qty: row.qty,
     precioVenta: row.precioVenta,
     costo: row.costo,
-    ganancia: row.ganancia
+    ganancia: row.ganancia,
+    costSource: row.costSource,
+    baseUnitCost: row.baseUnitCost,
+    unitCostEffective: row.unitCostEffective,
+    discountPct: row.discountPct
   }];
 
   const isMulti = products.length > 1;
@@ -1380,6 +1976,16 @@ function renderTableRow(row, rowNum, isPending) {
        </div>`
     : `<span class="size-tag">${escapeAttr(row.size)}</span>`;
 
+  const desktopCostHtml = isPending
+    ? (isMulti
+        ? `<div style="display: flex; flex-direction: column; gap: 3px; align-items: flex-end;">
+             ${products.map(p => renderPendingProductCostHtml(p, row.saleId)).join("")}
+           </div>`
+        : renderPendingProductCostHtml(products[0], row.saleId))
+    : (row.costo === 0
+        ? '<span class="badge-zero-cost" title="Sin costo para nosotros (Canje de puntos o regalo del proveedor)">$0 (Canje)</span>'
+        : `${formatCLP(row.costo)}${row.descuentoMartesAplicado ? ' <span class="badge-tuesday-discount" title="Descuento Martes aplicado">-10%</span>' : (row.costoEspecialProveedor ? ' <span class="badge-custom-cost" title="Costo especial proveedor">Desc.</span>' : '')}`);
+
   const fusionAttr = row.fusionKey ? `data-fusion-key="${escapeAttr(row.fusionKey)}"` : '';
   const isReadOnlyRow = Boolean(row.isReadOnly);
   const canRemoveHistoricalAdjustment = Boolean(row.canRemoveFromSalesSheet);
@@ -1417,7 +2023,7 @@ function renderTableRow(row, rowNum, isPending) {
         ${row.precioVenta === 0 ? '<span class="badge-client-gift">$0 (Regalo)</span>' : formatCLP(row.precioVenta)}
       </td>
       <td class="cost-cell">
-        ${row.costo === 0 ? '<span class="badge-zero-cost" title="Sin costo para nosotros (Canje de puntos o regalo del proveedor)">$0 (Canje)</span>' : formatCLP(row.costo)}
+        ${desktopCostHtml}
       </td>
       <td class="profit-cell ${row.ganancia === 0 ? 'profit-zero' : ''}">${row.ganancia > 0 ? '+' : ''}${formatCLP(row.ganancia)}</td>
       <td class="td-status">
@@ -1552,15 +2158,22 @@ function renderTable(rows) {
 
   // 1. Sección PENDIENTES POR PEDIR AL PROVEEDOR
   if (pendingRows.length > 0) {
-    const pendingUnits = pendingRows.reduce((sum, r) => sum + r.qty, 0);
-    const pendingBaseCost = pendingRows.reduce((sum, r) => sum + r.costo, 0);
-    const pendingSale = pendingRows.reduce((sum, r) => sum + r.precioVenta, 0);
+    const isPendingTueActive = isPendingTuesdayDiscountActive();
+    const pendingDiscountPct = Number(currentBalancesConfig?.descuentoMartesPorcentaje) || 10;
+    const supplierPendingRows = pendingRows.filter(r => getStatusSlug(r.estado) !== "cancelado");
+    const cancelledRows = pendingRows.filter(r => getStatusSlug(r.estado) === "cancelado");
+    const pendingUnits = supplierPendingRows.reduce((sum, r) => sum + r.qty, 0);
+    const cancelledUnits = cancelledRows.reduce((sum, r) => sum + r.qty, 0);
+    const pendingBaseCost = supplierPendingRows.reduce((sum, r) => sum + r.costo, 0);
+    const pendingCost = supplierPendingRows.reduce((sum, r) => sum + getEffectivePendingFinancials(r).effectiveCosto, 0);
+    const pendingSale = supplierPendingRows.reduce((sum, r) => sum + r.precioVenta, 0);
+    const pendingSavings = Math.max(0, pendingBaseCost - pendingCost);
 
     const minShipping = getNumericConfigValue(currentBalancesConfig?.envioGratisMinimo, 120000);
     const shippingFeeAmt = getNumericConfigValue(currentBalancesConfig?.costoEnvioFijo, 6000);
     const hasFreeShipping = pendingBaseCost >= minShipping;
     const pendingShippingFee = (pendingBaseCost > 0 && !hasFreeShipping) ? shippingFeeAmt : 0;
-    const pendingTotalCost = pendingBaseCost + pendingShippingFee;
+    const pendingTotalCost = pendingCost + pendingShippingFee;
     const pendingProfit = pendingSale - pendingTotalCost;
 
     const diffShipping = Math.max(0, minShipping - pendingBaseCost);
@@ -1583,6 +2196,7 @@ function renderTable(rows) {
               <i data-lucide="clock"></i>
               <span>Por Pedir al Proveedor</span>
               <span class="batches-count-pill pill-pending">${pendingUnits} un.</span>
+              ${cancelledUnits > 0 ? `<span class="batches-count-pill pill-cancelled">${cancelledUnits} cancelados</span>` : ''}
             </div>
             <span class="batches-divider-line line-pending"></span>
           </div>
@@ -1600,8 +2214,14 @@ function renderTable(rows) {
                 <span class="badge-supplier-tag badge-units" style="background: rgba(245, 158, 11, 0.2); color: #b45309;">
                   ${pendingUnits} un.
                 </span>
+                ${cancelledUnits > 0 ? `<span class="badge-supplier-tag badge-cancelled-units">${cancelledUnits} cancelados</span>` : ''}
               </div>
               <div class="supplier-header-actions">
+                <label class="pending-tuesday-toggle-pill ${isPendingTueActive ? 'is-active' : ''}" title="Activar/desactivar descuento de Martes (-${pendingDiscountPct}% proveedor) en Pendientes sin modificar la base de datos">
+                  <input type="checkbox" id="togglePendingTuesdayDiscount" ${isPendingTueActive ? 'checked' : ''}>
+                  <i data-lucide="tag" style="width: 12px; height: 12px;"></i>
+                  <span>Martes -${pendingDiscountPct}%</span>
+                </label>
                 ${shippingTag}
                 <button type="button" class="btn-create-supplier-batch" id="btnOpenBatchModal" title="Abrir resumen y preparar pedido al proveedor">
                   <i data-lucide="package-plus"></i>
@@ -1620,9 +2240,10 @@ function renderTable(rows) {
                 <span class="stat-label">Venta</span>
                 <span class="stat-value">${formatCLP(pendingSale)}</span>
               </div>
-              <div class="batch-mobile-stat" title="Costo estimado a pagar al proveedor (${pendingShippingFee > 0 ? `Flete: +${formatCLP(pendingShippingFee)}. ` : (hasFreeShipping ? 'Envío Gratis. ' : '')}Costo base: ${formatCLP(pendingBaseCost)})">
+              <div class="batch-mobile-stat" title="Costo estimado a pagar al proveedor${pendingSavings > 0 ? ` (Normal: ${formatCLP(pendingBaseCost)}, Ahorro: -${formatCLP(pendingSavings)})` : ''}${pendingShippingFee > 0 ? `. Flete: +${formatCLP(pendingShippingFee)}` : (hasFreeShipping ? '. Envío Gratis.' : '')}">
                 <span class="stat-label">Costo Est.</span>
                 <span class="stat-value val-cost">${formatCLP(pendingTotalCost)}</span>
+                ${pendingSavings > 0 ? `<span style="font-size: 0.66rem; color: #9333ea; font-weight: 700;">-${formatCLP(pendingSavings)} desc.</span>` : ''}
               </div>
               <div class="batch-mobile-stat stat-highlight" title="Ganancia Real Estimada (Venta - Costo Est. ${pendingShippingFee > 0 ? 'incluyendo flete' : ''})">
                 <span class="stat-label">Ganancia</span>
@@ -1668,21 +2289,34 @@ function renderTable(rows) {
     const batchObj = orderedBatches[batchKey];
     const bRows = batchObj.rows;
     const bFusedRows = fusedBatchMap[batchKey] || [];
-    const bUnits = bRows.reduce((sum, r) => sum + r.qty, 0);
-    const bCost = bRows.reduce((sum, r) => sum + r.costo, 0);
-    const bSale = bRows.reduce((sum, r) => sum + r.precioVenta, 0);
+    const supplierRows = bRows.filter(r => getStatusSlug(r.estado) !== "cancelado");
+    const cancelledRows = bRows.filter(r => getStatusSlug(r.estado) === "cancelado");
+    const bUnits = supplierRows.reduce((sum, r) => sum + r.qty, 0);
+    const bCancelledUnits = cancelledRows.reduce((sum, r) => sum + r.qty, 0);
+    const bCost = supplierRows.reduce((sum, r) => sum + r.costo, 0);
+    const bSale = supplierRows.reduce((sum, r) => sum + r.precioVenta, 0);
     const bTitle = batchObj.title || getSupplierBatchTitle(batchKey);
     const isCollapsed = collapsedSupplierBatches.has(batchKey);
 
-// Costo dinámico basado exactamente en los productos actuales del lote
+    // Cálculos de descuento y costo exacto del lote
+    const hasPerItemCostData = supplierRows.some(r => r.unitCostOriginal !== undefined || r.descuentoMartesAplicado || r.costoEspecialProveedor);
+    const isTuesdayDiscountActive = tuesdayBatches.has(batchKey);
+    const discountPct = Number(currentBalancesConfig?.descuentoMartesPorcentaje) || 10;
+    const discountAmt = (!hasPerItemCostData && isTuesdayDiscountActive) ? Math.round(bCost * (discountPct / 100)) : 0;
+    const costAfterDiscount = bCost - discountAmt;
+    const bOriginalCost = hasPerItemCostData
+      ? supplierRows.reduce((s, r) => s + (r.unitCostOriginal !== undefined ? r.unitCostOriginal * r.qty : r.costo), 0)
+      : bCost;
+    const bSavedAmt = hasPerItemCostData ? Math.max(0, bOriginalCost - bCost) : discountAmt;
+
     const minShipping = getNumericConfigValue(currentBalancesConfig?.envioGratisMinimo, 120000);
     const shippingFeeAmt = getNumericConfigValue(currentBalancesConfig?.costoEnvioFijo, 6000);
-    const hasFreeShipping = bCost >= minShipping;
-    const shippingFee = (bCost > 0 && !hasFreeShipping) ? shippingFeeAmt : 0;
+    const hasFreeShipping = costAfterDiscount >= minShipping;
+    const shippingFee = (costAfterDiscount > 0 && !hasFreeShipping) ? shippingFeeAmt : 0;
 
-    const totalCostoFinal = bCost;
+    const totalCostoFinal = costAfterDiscount;
     const bProfit = bSale - totalCostoFinal;
-    const supplierTotalTitle = `Total proveedor sin envío (${hasFreeShipping ? 'Envío gratis. ' : ''}Costo base: ${formatCLP(bCost)})`;
+    const supplierTotalTitle = `Total proveedor sin envío (${hasFreeShipping ? 'Envío gratis. ' : ''}Costo base: ${formatCLP(totalCostoFinal)})`;
 
     html += `
       <tr class="tr-supplier-header group-ordered" data-batch-key="${batchKey}">
@@ -1696,6 +2330,7 @@ function renderTable(rows) {
                 <span class="badge-supplier-tag badge-units">
                   ${bUnits} un.
                 </span>
+                ${bCancelledUnits > 0 ? `<span class="badge-supplier-tag badge-cancelled-units">${bCancelledUnits} cancelados</span>` : ''}
               </div>
               <div class="supplier-header-actions">
                 ${shippingFee > 0 ? `
@@ -1722,7 +2357,7 @@ function renderTable(rows) {
                 <span class="stat-label">Venta</span>
                 <span class="stat-value">${formatCLP(bSale)}</span>
               </div>
-              <div class="batch-mobile-stat" title="${supplierTotalTitle}">
+              <div class="batch-mobile-stat" title="${supplierTotalTitle}${bSavedAmt > 0 ? ` Ahorro aplicado: -${formatCLP(bSavedAmt)}. Costo base: ${formatCLP(bOriginalCost)}` : ''}">
                 <span class="stat-label">Total Prov</span>
                 <span class="stat-value val-cost">${formatCLP(totalCostoFinal)}</span>
               </div>
@@ -1893,8 +2528,14 @@ function updateMetrics(rows) {
 
   rows.forEach(r => {
     totalVentas += r.precioVenta;
-    totalCostos += r.costo;
-    totalGanancias += r.ganancia;
+    if (resolveSupplierBatch(r).isPending) {
+      const eff = getEffectivePendingFinancials(r);
+      totalCostos += eff.effectiveCosto;
+      totalGanancias += eff.effectiveGanancia;
+    } else {
+      totalCostos += r.costo;
+      totalGanancias += r.ganancia;
+    }
     totalUnidades += r.qty;
   });
 
@@ -2475,6 +3116,14 @@ tableBody.addEventListener("change", async event => {
         if (rowObj) setItemReceivedNoticeSent(rowObj, false);
       }
     }
+    if (newSlug === "pedido") {
+      if (fusionKey && activeFusedRowsMap.has(fusionKey)) {
+        (activeFusedRowsMap.get(fusionKey).items || []).forEach(it => setItemOrderNoticeSent(it, false));
+      } else {
+        const rowObj = allSaleRows.find(r => r.saleId === saleId && r.code === code);
+        if (rowObj) setItemOrderNoticeSent(rowObj, false);
+      }
+    }
 
     const tr = target.closest("tr");
     if (tr) {
@@ -2505,6 +3154,10 @@ tableBody.addEventListener("change", async event => {
           updateFields.avisoRecepcionEnviado = false;
           it.avisoRecepcionEnviado = false;
         }
+        if (newSlug === "pedido") {
+          updateFields.avisoPedidoEnviado = false;
+          it.avisoPedidoEnviado = false;
+        }
         if (newSlug === "pedido" && !it.fechaPedidoProveedor) {
           const siblingWithBatch = allSaleRows.find(r => r.saleId === it.saleId && r.fechaPedidoProveedor);
           if (siblingWithBatch) {
@@ -2520,6 +3173,9 @@ tableBody.addEventListener("change", async event => {
           inAll.estado = newStatus;
           if (newSlug === "recepcionado") {
             inAll.avisoRecepcionEnviado = false;
+          }
+          if (newSlug === "pedido") {
+            inAll.avisoPedidoEnviado = false;
           }
           if (updateFields.fechaPedidoProveedor) {
             inAll.fechaPedidoProveedor = updateFields.fechaPedidoProveedor;
@@ -2552,6 +3208,9 @@ tableBody.addEventListener("change", async event => {
     if (newSlug === "recepcionado") {
       updateFields.avisoRecepcionEnviado = false;
     }
+    if (newSlug === "pedido") {
+      updateFields.avisoPedidoEnviado = false;
+    }
 
     // Si se pasa a Pedido y no tiene fechaPedidoProveedor, heredar lote de algún ítem hermano de la misma venta
     if (newSlug === "pedido") {
@@ -2573,6 +3232,9 @@ tableBody.addEventListener("change", async event => {
         r.estado = newStatus;
         if (newSlug === "recepcionado") {
           r.avisoRecepcionEnviado = false;
+        }
+        if (newSlug === "pedido") {
+          r.avisoPedidoEnviado = false;
         }
         if (updateFields.fechaPedidoProveedor) {
           r.fechaPedidoProveedor = updateFields.fechaPedidoProveedor;
@@ -2683,14 +3345,21 @@ tableBody.addEventListener("change", async event => {
 // ==========================================================================
 // 7.1 CONTROL Y GESTIÓN DE LOTES / PEDIDOS AL PROVEEDOR
 // ==========================================================================
+const activeBatchSummaryItemsMap = new Map();
 
-// Extrae el resumen de perfumes pendientes agrupados únicamente por Código y Formato (ml)
-function getPendingSummaryItems() {
+// Extrae el resumen de perfumes pendientes agrupados por Código, Formato (ml) y condición de costo (Pagado vs Canje/Regalo)
+function getPendingSummaryItems(forceTuesday = null) {
   const pendingRows = allSaleRows.filter(r => resolveSupplierBatch(r).isPending);
   const summaryMap = new Map();
 
   pendingRows.forEach(r => {
-    const key = `${r.code}___${r.size}`;
+    const isCancelled = getStatusSlug(r.estado) === "cancelado";
+    const eff = getEffectivePendingFinancials(r, forceTuesday);
+    const isGiftOrCanje = !isCancelled && isRowSupplierGiftOrCanje(r, eff.effectiveUnitCost);
+    const isClientGift = Boolean(r.esRegaloCliente || Number(r.precioVenta) === 0);
+    const costBucket = isCancelled ? "CANCELLED" : (isGiftOrCanje ? "CANJE" : `PAID_${eff.effectiveUnitCost}`);
+    const key = `${r.code}___${r.size}___${costBucket}`;
+
     if (!summaryMap.has(key)) {
       summaryMap.set(key, {
         key: key,
@@ -2698,46 +3367,142 @@ function getPendingSummaryItems() {
         size: r.size,
         fragrance: r.fragrance || "",
         totalQty: 0,
+        unitCost: isCancelled ? 0 : eff.effectiveUnitCost,
+        baseUnitCost: isCancelled ? 0 : eff.baseUnitCost,
+        costSource: eff.costSource,
+        hasCustomCost: !isCancelled && eff.hasCustomCost,
+        isGiftOrCanje: isGiftOrCanje,
+        isCancelled: isCancelled,
+        hasClientGift: false,
+        totalCost: 0,
         rows: []
       });
     }
     const item = summaryMap.get(key);
-    item.totalQty += Number(r.qty) || 1;
+    item.totalQty += eff.qty;
+    if (!isCancelled) item.totalCost += eff.effectiveCosto;
+    if (isClientGift) item.hasClientGift = true;
+    if (!isCancelled && eff.hasCustomCost) item.hasCustomCost = true;
     item.rows.push(r);
   });
 
   const items = Array.from(summaryMap.values()).map(item => {
-    const inCart = item.rows.length > 0 && item.rows.every(r => getStatusSlug(r.estado) === "encarrito");
+    const inCart = !item.isCancelled && item.rows.length > 0 && item.rows.every(r => getStatusSlug(r.estado) === "encarrito");
+    const isFaltante = item.rows.length > 0 && item.rows.every(r => getStatusSlug(r.estado) === "faltante");
     return {
       ...item,
-      inCart: inCart
+      inCart: inCart,
+      isFaltante: isFaltante,
+      cancelledQty: item.isCancelled ? item.totalQty : 0,
+      supplierQty: item.isCancelled ? 0 : item.totalQty
     };
   });
 
-  // Ordenar alfabéticamente y numéricamente por código
-  items.sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }));
+  // Ordenar por código (numérico) y dejar pagados antes que canjes/regalos del mismo producto
+  items.sort((a, b) => {
+    const codeCmp = a.code.localeCompare(b.code, undefined, { numeric: true });
+    if (codeCmp !== 0) return codeCmp;
+    if (a.isGiftOrCanje !== b.isGiftOrCanje) return a.isGiftOrCanje ? 1 : -1;
+    return (b.unitCost || 0) - (a.unitCost || 0);
+  });
   return items;
 }
 
+function updateBatchModalTotalsPreview() {
+  const listEl = document.getElementById("batchModalItemsList");
+  const totalCostEl = document.getElementById("batchModalTotalCost");
+  const totalCostLabelEl = document.getElementById("batchModalTotalCostLabel");
+  const shippingNoteEl = document.getElementById("batchModalShippingNote");
+  if (!listEl || !totalCostEl) return;
+
+  const inputs = Array.from(listEl.querySelectorAll(".batch-cost-input"));
+  const hasCartItems = Array.from(listEl.querySelectorAll(".batch-item-row")).some(row => row.classList.contains("in-cart"));
+
+  let estimatedTotal = 0;
+  inputs.forEach(inp => {
+    const rowEl = inp.closest(".batch-item-row");
+    if (!rowEl) return;
+    if (hasCartItems && !rowEl.classList.contains("in-cart")) return;
+    const qty = Math.max(1, Number(inp.dataset.qty) || 1);
+    const unitVal = Math.max(0, Math.round(Number(inp.value) || 0));
+    estimatedTotal += unitVal * qty;
+
+    const subEl = rowEl.querySelector(".batch-cost-sub");
+    if (subEl && qty > 1 && unitVal > 0) {
+      subEl.textContent = `Sub: ${formatCLP(unitVal * qty)}`;
+    }
+  });
+
+  if (totalCostLabelEl) {
+    totalCostLabelEl.textContent = hasCartItems ? "En Carrito Prov.:" : "Total Prov. Est.:";
+  }
+  totalCostEl.textContent = formatCLP(estimatedTotal);
+
+  if (shippingNoteEl) {
+    const minShipping = Number(currentBalancesConfig?.envioGratisMinimo) || 120000;
+    const shippingFeeAmt = Number(currentBalancesConfig?.costoEnvioFijo) || 6000;
+    if (estimatedTotal === 0) {
+      shippingNoteEl.innerHTML = `<span style="color: #16a34a; font-weight: 600;">🎁 Solo canjes / regalos ($0 proveedor)</span>`;
+    } else if (estimatedTotal >= minShipping) {
+      shippingNoteEl.innerHTML = `<span style="color: #16a34a; font-weight: 600;">🎉 Envío gratis alcanzado (Meta: ${formatCLP(minShipping)})</span>`;
+    } else {
+      const diff = minShipping - estimatedTotal;
+      shippingNoteEl.innerHTML = `<span>🚚 Falta <strong>${formatCLP(diff)}</strong> para envío gratis (Flete: ${formatCLP(shippingFeeAmt)})</span>`;
+    }
+  }
+}
+
 // Renderizar el modal interactivo con el resumen de perfumes pendientes
-function renderSupplierBatchModal() {
+function renderSupplierBatchModal(syncTuesdayFromDate = false) {
   const modalEl = document.getElementById("modalSupplierBatch");
   if (!modalEl) return;
 
-  const summaryItems = getPendingSummaryItems();
+  const dateInput = document.getElementById("batchSupplierDate");
+  const chosenDate = (dateInput && dateInput.value) ? dateInput.value : getLocalTodayStr();
+  const d = new Date(chosenDate + "T12:00:00");
+  const isTue = (d.getDay() === 2);
+  const cbTuesday = document.getElementById("batchModalTuesdayDiscount");
+
+  if (cbTuesday && syncTuesdayFromDate) {
+    if (chosenDate === getLocalTodayStr()) {
+      cbTuesday.checked = isPendingTuesdayDiscountActive();
+    } else {
+      cbTuesday.checked = isTue || tuesdayBatches.has(chosenDate);
+    }
+  }
+
+  const useTuesday = cbTuesday ? cbTuesday.checked : isPendingTuesdayDiscountActive();
+  const discountPct = Number(currentBalancesConfig?.descuentoMartesPorcentaje) || 10;
+  const badgeDiscount = document.getElementById("batchModalDiscountBadge");
+  if (badgeDiscount) {
+    badgeDiscount.textContent = `-${discountPct}% proveedor`;
+  }
+  const tuesdayLabel = document.getElementById("batchModalTuesdayLabel");
+  if (tuesdayLabel) {
+    tuesdayLabel.textContent = `¿Pedido en Martes? (Aplica descuento del ${discountPct}% del proveedor)`;
+  }
+
+  const summaryItems = getPendingSummaryItems(useTuesday);
+  activeBatchSummaryItemsMap.clear();
+  summaryItems.forEach(it => activeBatchSummaryItemsMap.set(it.key, it));
+
   const totalUnitsEl = document.getElementById("batchModalTotalUnits");
   const cartUnitsEl = document.getElementById("batchModalCartUnits");
   const pendingUnitsEl = document.getElementById("batchModalPendingUnits");
+  const cancelledUnitsEl = document.getElementById("batchModalCancelledUnits");
   const listEl = document.getElementById("batchModalItemsList");
   const btnFinalizeText = document.getElementById("btnConfirmBatchText");
 
-  const totalUnits = summaryItems.reduce((acc, it) => acc + it.totalQty, 0);
-  const cartUnits = summaryItems.filter(it => it.inCart).reduce((acc, it) => acc + it.totalQty, 0);
+  const totalUnits = summaryItems.reduce((acc, it) => acc + it.supplierQty, 0);
+  const cartUnits = summaryItems.filter(it => it.inCart).reduce((acc, it) => acc + it.supplierQty, 0);
   const pendingUnits = totalUnits - cartUnits;
+  const cancelledUnits = summaryItems.reduce((acc, it) => acc + it.cancelledQty, 0);
 
   if (totalUnitsEl) totalUnitsEl.textContent = `${totalUnits} un.`;
   if (cartUnitsEl) cartUnitsEl.textContent = `${cartUnits} un.`;
   if (pendingUnitsEl) pendingUnitsEl.textContent = `${pendingUnits} un.`;
+  if (cancelledUnitsEl) cancelledUnitsEl.textContent = `${cancelledUnits} un.`;
+  if (btnConfirmBatch) btnConfirmBatch.disabled = totalUnits === 0 && cancelledUnits === 0;
 
   if (btnFinalizeText) {
     if (cartUnits > 0) {
@@ -2756,36 +3521,78 @@ function renderSupplierBatchModal() {
       `;
     } else {
       listEl.innerHTML = summaryItems.map(item => {
-        const isFaltante = item.rows.some(r => getStatusSlug(r.estado) === "faltante");
+        const hasFaltante = item.rows.some(r => getStatusSlug(r.estado) === "faltante");
+        const rowClasses = [
+          "batch-item-row",
+          item.isCancelled ? "is-cancelled" : (item.inCart ? "in-cart" : (item.isFaltante ? "is-faltante" : "is-pending")),
+          item.isGiftOrCanje ? "is-gift-item" : ""
+        ].filter(Boolean).join(" ");
+
+        const inputClasses = [
+          "batch-cost-input",
+          item.isGiftOrCanje ? "is-zero-cost" : (item.hasCustomCost ? "is-custom-cost" : "")
+        ].filter(Boolean).join(" ");
+
+        let subLabel = "";
+        if (item.isCancelled) {
+          subLabel = "No se pide al proveedor";
+        } else if (item.isGiftOrCanje) {
+          subLabel = "Sin costo ($0)";
+        } else if (item.totalQty > 1) {
+          subLabel = `Sub: ${formatCLP(item.totalCost)}`;
+        } else if (item.costSource === "tuesday") {
+          subLabel = `Norm: ${formatCLP(item.baseUnitCost)} (-${discountPct}%)`;
+        } else if (item.hasCustomCost) {
+          subLabel = `Norm: ${formatCLP(item.baseUnitCost)}`;
+        }
+
         return `
-        <div class="batch-item-row ${item.inCart ? 'in-cart' : 'is-pending'}" data-key="${item.key}">
+        <div class="${rowClasses}" data-key="${escapeAttr(item.key)}">
           <div class="batch-col-code">
-            <span class="code-chip" title="${item.fragrance}">${item.code}</span>
+            <span class="code-chip" title="${escapeAttr(item.fragrance)}">${escapeAttr(item.code)}</span>
           </div>
           <div class="batch-col-name">
-            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
-              <strong class="item-name" style="font-size: 0.85rem; color: var(--text-title);" title="${item.fragrance}">${item.fragrance}</strong>
-              ${isFaltante ? `<span class="badge-faltante-item" style="font-size: 0.68rem; color: #dc2626; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.25); padding: 1px 6px; border-radius: 4px; font-weight: 700;">Faltante anterior</span>` : ''}
+            <div style="display: flex; align-items: center; gap: 5px; flex-wrap: wrap;">
+              <strong class="item-name" style="font-size: 0.84rem; color: var(--text-title);" title="${escapeAttr(item.fragrance)}">${escapeAttr(item.fragrance)}</strong>
+              ${item.isCancelled ? `<span class="badge-cancelled-item">Cancelado</span>` : ''}
+              ${item.isGiftOrCanje ? `<span class="badge-canje-modal" title="Canje de puntos o regalo del proveedor ($0) — no pedir como producto pagado">🎁 CANJE / REGALO ($0)</span>` : ''}
+              ${item.hasClientGift ? `<span class="badge-regalo-cliente-modal" title="Regalo para el cliente ($0 venta)">✨ Regalo cliente</span>` : ''}
+              ${hasFaltante ? `<span class="badge-faltante-item" style="font-size: 0.68rem; color: #dc2626; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.25); padding: 1px 6px; border-radius: 4px; font-weight: 700;">Faltante</span>` : ''}
             </div>
           </div>
           <div class="batch-col-size">
-            <span class="size-tag">${item.size}</span>
+            <span class="size-tag">${escapeAttr(item.size)}</span>
           </div>
           <div class="batch-col-qty">
             <strong class="qty-badge">${item.totalQty} un.</strong>
           </div>
+          <div class="batch-col-cost">
+            ${item.isCancelled ? `
+              <span class="badge-cancelled-item">Cancelado — $0</span>
+            ` : `
+              <div class="batch-cost-input-wrap">
+                <input type="number" min="0" step="100" class="${inputClasses}" data-action="batch-item-cost-input" data-key="${escapeAttr(item.key)}" data-qty="${item.totalQty}" value="${item.unitCost}" title="Costo unitario proveedor (puedes editar si tiene un descuento mayor o poner 0 si es canje/regalo)">
+                ${item.hasCustomCost ? `<button type="button" class="btn-reset-item-cost" data-action="batch-reset-item-cost" data-key="${escapeAttr(item.key)}" title="Restablecer costo automático">↺</button>` : ''}
+              </div>
+              ${subLabel ? `<span class="batch-cost-sub">${subLabel}</span>` : ''}
+            `}
+          </div>
           <div class="batch-col-action">
-            <button type="button" class="btn-cart-toggle ${item.inCart ? 'state-cart' : 'state-pending'}" data-action="toggle-item-cart" data-key="${item.key}" title="${item.inCart ? 'En Carrito (clic para volver a Pendiente)' : 'Pendiente (clic para pasar a Carrito)'}">
-              ${item.inCart ? `
-                <i data-lucide="shopping-cart" style="width: 13px; height: 13px;"></i>
-                <span>En Carrito ✓</span>
-              ` : `
-                <i data-lucide="clock" style="width: 13px; height: 13px;"></i>
-                <span>Pendiente</span>
-                <i data-lucide="arrow-right" style="width: 11px; height: 11px;"></i>
-                <i data-lucide="shopping-cart" style="width: 13px; height: 13px;"></i>
-              `}
+            ${!item.isCancelled ? `
+            <button type="button" class="btn-cart-icon-toggle ${item.inCart ? 'state-cart' : 'state-pending'}" data-action="toggle-item-cart" data-key="${escapeAttr(item.key)}" title="${item.inCart ? 'En Carrito (clic para volver a Pendiente)' : 'Pasar a Carrito'}" aria-label="${item.inCart ? 'Quitar del carrito' : 'Pasar a Carrito'}">
+              <i data-lucide="shopping-cart" style="width: 15px; height: 15px;"></i>
             </button>
+            <button type="button" class="btn-faltante-toggle ${item.isFaltante ? 'is-active' : ''}" data-action="toggle-item-faltante" data-key="${escapeAttr(item.key)}" title="${item.isFaltante ? 'Quitar Faltante (volver a Pendiente)' : 'Marcar como Faltante'}">
+              <i data-lucide="alert-triangle" style="width: 12px; height: 12px;"></i>
+              <span>Faltante</span>
+            </button>
+            ${item.isFaltante ? `
+              <button type="button" class="btn-missing-whatsapp" data-action="open-missing-product" data-key="${escapeAttr(item.key)}" title="Consultar al cliente por WhatsApp y elegir alternativas">
+                <i data-lucide="message-circle" style="width: 12px; height: 12px;"></i>
+                <span>Cliente</span>
+              </button>
+            ` : ''}
+            ` : `<span class="badge-cancelled-item">Solo cantidad cancelada</span>`}
           </div>
         </div>
       `;
@@ -2793,6 +3600,7 @@ function renderSupplierBatchModal() {
     }
   }
 
+  updateBatchModalTotalsPreview();
   ensureLucideIconsReady();
 }
 
@@ -2809,10 +3617,10 @@ document.addEventListener("click", event => {
 
   const dateInput = document.getElementById("batchSupplierDate");
   if (dateInput && !dateInput.value) {
-    dateInput.value = new Date().toISOString().split("T")[0];
+    dateInput.value = getLocalTodayStr();
   }
 
-  renderSupplierBatchModal();
+  renderSupplierBatchModal(true);
 
   const modalEl = document.getElementById("modalSupplierBatch");
   if (modalEl) modalEl.hidden = false;
@@ -2827,38 +3635,197 @@ document.addEventListener("click", event => {
   if (msg) showToast(msg);
 });
 
-// Modificar el estado de un perfume individual (Pendiente <-> En Carrito)
-document.addEventListener("click", async event => {
-  const btn = event.target.closest('[data-action="toggle-item-cart"]');
-  if (!btn) return;
+// Toggle descuento de Martes en la cabecera de PENDIENTES
+document.addEventListener("change", event => {
+  const toggle = event.target.closest("#togglePendingTuesdayDiscount");
+  if (!toggle) return;
 
-  const key = btn.dataset.key;
-  const summaryItems = getPendingSummaryItems();
-  const targetItem = summaryItems.find(it => it.key === key);
+  setPendingTuesdayDiscountActive(toggle.checked);
+  applyFilters();
+  const discountPct = Number(currentBalancesConfig?.descuentoMartesPorcentaje) || 10;
+  showToast(toggle.checked
+    ? `Descuento Martes (-${discountPct}%) aplicado en Pendientes ✓`
+    : "Mostrando costos normales de catálogo en Pendientes");
+});
+
+// Edición inline de costo unitario directamente en la tabla de PENDIENTES
+document.addEventListener("click", event => {
+  const editBtn = event.target.closest('[data-action="edit-pending-cost"]');
+  if (editBtn) {
+    const wrap = editBtn.closest(".pending-cost-cell-wrap");
+    if (!wrap) return;
+    const saleId = editBtn.dataset.saleId || "";
+    const code = editBtn.dataset.code || "";
+    const size = editBtn.dataset.size || "";
+    const currentUnitCost = Number(editBtn.dataset.currentUnitCost) || 0;
+
+    wrap.innerHTML = `
+      <form class="pending-cost-inline-form" data-sale-id="${escapeAttr(saleId)}" data-code="${escapeAttr(code)}" data-size="${escapeAttr(size)}">
+        <input type="number" min="0" step="100" class="pending-cost-inline-input" value="${currentUnitCost}" aria-label="Costo unitario proveedor">
+        <button type="submit" class="btn-inline-cost-action save" title="Guardar costo">✓</button>
+        <button type="button" class="btn-inline-cost-action cancel" data-action="cancel-pending-cost" title="Cancelar">✕</button>
+      </form>
+    `;
+    const input = wrap.querySelector(".pending-cost-inline-input");
+    if (input) {
+      input.focus();
+      input.select();
+    }
+    return;
+  }
+
+  if (event.target.closest('[data-action="cancel-pending-cost"]')) {
+    applyFilters();
+    return;
+  }
+
+  const resetBtn = event.target.closest('[data-action="reset-pending-cost"]');
+  if (resetBtn) {
+    clearPendingCustomCost(resetBtn.dataset.saleId, resetBtn.dataset.code, resetBtn.dataset.size);
+    applyFilters();
+    showToast("Costo restablecido al valor automático ✓");
+  }
+});
+
+document.addEventListener("submit", event => {
+  const form = event.target.closest(".pending-cost-inline-form");
+  if (!form) return;
+  event.preventDefault();
+
+  const input = form.querySelector(".pending-cost-inline-input");
+  const rawVal = input ? input.value.trim() : "";
+  if (rawVal === "" || isNaN(Number(rawVal)) || Number(rawVal) < 0) {
+    applyFilters();
+    return;
+  }
+
+  setPendingCustomCost(form.dataset.saleId, form.dataset.code, form.dataset.size, Number(rawVal));
+  applyFilters();
+  showToast("Costo unitario ajustado solo para Pendientes ✓");
+});
+
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && event.target.closest(".pending-cost-inline-input")) {
+    applyFilters();
+  }
+});
+
+// Listener de cambio de fecha y checkbox de descuento martes en el modal de pedido proveedor
+const batchSupplierDateInput = document.getElementById("batchSupplierDate");
+if (batchSupplierDateInput) {
+  batchSupplierDateInput.addEventListener("change", () => {
+    renderSupplierBatchModal(true);
+  });
+}
+
+const batchModalTuesdayCheckbox = document.getElementById("batchModalTuesdayDiscount");
+if (batchModalTuesdayCheckbox) {
+  batchModalTuesdayCheckbox.addEventListener("change", () => {
+    setPendingTuesdayDiscountActive(batchModalTuesdayCheckbox.checked);
+    renderSupplierBatchModal(false);
+    applyFilters();
+  });
+}
+
+// Edición en vivo del costo unitario desde el modal "Pasar Pedido a Proveedor"
+document.addEventListener("input", event => {
+  if (event.target.closest('[data-action="batch-item-cost-input"]')) {
+    updateBatchModalTotalsPreview();
+  }
+});
+
+document.addEventListener("change", event => {
+  const inp = event.target.closest('[data-action="batch-item-cost-input"]');
+  if (!inp) return;
+
+  const key = inp.dataset.key;
+  const targetItem = activeBatchSummaryItemsMap.get(key);
   if (!targetItem) return;
 
-  const nextStatus = targetItem.inCart ? "Pendiente" : "en carrito";
+  const rawVal = inp.value.trim();
+  const parsed = rawVal === "" ? targetItem.baseUnitCost : Math.max(0, Math.round(Number(rawVal) || 0));
 
-  // Actualizar en memoria local
+  targetItem.rows.forEach(r => {
+    setPendingCustomCost(r.saleId, r.code, r.size, parsed);
+  });
+
+  renderSupplierBatchModal(false);
+  applyFilters();
+});
+
+document.addEventListener("click", event => {
+  const resetBtn = event.target.closest('[data-action="batch-reset-item-cost"]');
+  if (!resetBtn) return;
+
+  const key = resetBtn.dataset.key;
+  const targetItem = activeBatchSummaryItemsMap.get(key);
+  if (!targetItem) return;
+
+  targetItem.rows.forEach(r => {
+    clearPendingCustomCost(r.saleId, r.code, r.size);
+  });
+
+  renderSupplierBatchModal(false);
+  applyFilters();
+});
+
+async function updateBatchSummaryItemStatus(targetItem, nextStatus, toastMsg = "") {
+  if (!targetItem) return;
+
   targetItem.rows.forEach(r => {
     r.estado = nextStatus;
   });
 
-  // Re-renderizar modal y actualizar la tabla principal
-  renderSupplierBatchModal();
+  renderSupplierBatchModal(false);
   applyFilters();
+  if (toastMsg) showToast(toastMsg);
 
-  // Guardar en Firestore atómicamente por saleId
   try {
     const rowUpdates = targetItem.rows.map(r => ({
       saleId: r.saleId,
       code: r.code,
+      size: r.size,
       changes: { estado: nextStatus }
     }));
     await updateMultipleSaleRows(rowUpdates);
   } catch (err) {
     console.error("Error al actualizar estado en Firestore:", err);
     showToast("Error al sincronizar con Firestore: " + err.message);
+  }
+}
+
+// Modificar el estado de un perfume individual (Pendiente <-> En Carrito / Faltante)
+document.addEventListener("click", async event => {
+  const cartBtn = event.target.closest('[data-action="toggle-item-cart"]');
+  if (cartBtn) {
+    const key = cartBtn.dataset.key;
+    const targetItem = activeBatchSummaryItemsMap.get(key) || getPendingSummaryItems().find(it => it.key === key);
+    if (!targetItem) return;
+    const nextStatus = targetItem.inCart ? "Pendiente" : "en carrito";
+    await updateBatchSummaryItemStatus(targetItem, nextStatus);
+    return;
+  }
+
+  const faltanteBtn = event.target.closest('[data-action="toggle-item-faltante"]');
+  if (faltanteBtn) {
+    const key = faltanteBtn.dataset.key;
+    const targetItem = activeBatchSummaryItemsMap.get(key) || getPendingSummaryItems().find(it => it.key === key);
+    if (!targetItem) return;
+    const nextStatus = targetItem.isFaltante ? "Pendiente" : "Faltante";
+    const msg = nextStatus === "Faltante"
+      ? `${targetItem.code} marcado como Faltante ✓`
+      : `${targetItem.code} vuelto a Pendiente ✓`;
+    await updateBatchSummaryItemStatus(targetItem, nextStatus, msg);
+    if (nextStatus === "Faltante") {
+      openMissingProductModal(targetItem);
+    }
+  }
+
+  const missingClientBtn = event.target.closest('[data-action="open-missing-product"]');
+  if (missingClientBtn) {
+    const key = missingClientBtn.dataset.key;
+    const targetItem = activeBatchSummaryItemsMap.get(key) || getPendingSummaryItems().find(it => it.key === key);
+    if (targetItem) openMissingProductModal(targetItem);
   }
 });
 
@@ -2870,19 +3837,21 @@ document.addEventListener("click", async event => {
   const rowUpdates = [];
 
   summaryItems.forEach(it => {
+    if (it.isCancelled) return;
     it.rows.forEach(r => {
       if (getStatusSlug(r.estado) !== "encarrito") {
         r.estado = "en carrito";
         rowUpdates.push({
           saleId: r.saleId,
           code: r.code,
+          size: r.size,
           changes: { estado: "en carrito" }
         });
       }
     });
   });
 
-  renderSupplierBatchModal();
+  renderSupplierBatchModal(false);
   applyFilters();
 
   if (rowUpdates.length > 0) {
@@ -2903,19 +3872,21 @@ document.addEventListener("click", async event => {
   const rowUpdates = [];
 
   summaryItems.forEach(it => {
+    if (it.isCancelled) return;
     it.rows.forEach(r => {
       if (getStatusSlug(r.estado) === "encarrito") {
         r.estado = "Pendiente";
         rowUpdates.push({
           saleId: r.saleId,
           code: r.code,
+          size: r.size,
           changes: { estado: "Pendiente" }
         });
       }
     });
   });
 
-  renderSupplierBatchModal();
+  renderSupplierBatchModal(false);
   applyFilters();
 
   if (rowUpdates.length > 0) {
@@ -2936,22 +3907,28 @@ if (btnConfirmBatch) {
     if (pendingRows.length === 0) {
       const m = document.getElementById("modalSupplierBatch");
       if (m) m.hidden = true;
+      showToast("No hay perfumes para agregar al lote");
       return;
     }
 
-    // Identificar qué filas van al nuevo pedido (las que están en carrito)
-    let rowsToFinalize = pendingRows.filter(r => getStatusSlug(r.estado) === "encarrito");
+    const cancelledRows = pendingRows.filter(r => getStatusSlug(r.estado) === "cancelado");
+    const activePendingRows = pendingRows.filter(r => getStatusSlug(r.estado) !== "cancelado");
+    let activeRowsToFinalize = activePendingRows.filter(r => getStatusSlug(r.estado) === "encarrito");
 
     // Si no hay ninguna marcada en carrito, consultar si desea pasar todos los pendientes
-    if (rowsToFinalize.length === 0) {
-      const confirmAll = confirm(`No has marcado perfumes en carrito. ¿Deseas finalizar y pasar TODOS los ${pendingRows.length} perfumes pendientes al nuevo Pedido Proveedor?`);
+    if (activeRowsToFinalize.length === 0 && activePendingRows.length > 0) {
+      const pendingUnits = activePendingRows.reduce((sum, r) => sum + (Number(r.qty) || 1), 0);
+      const confirmAll = confirm(`No has marcado perfumes en carrito. ¿Deseas finalizar y pasar todas las ${pendingUnits} unidades activas al nuevo Pedido Proveedor?`);
       if (!confirmAll) return;
-      rowsToFinalize = pendingRows;
+      activeRowsToFinalize = activePendingRows;
     }
+    const rowsToFinalize = [...activeRowsToFinalize, ...cancelledRows];
 
     const dateInput = document.getElementById("batchSupplierDate");
-    const chosenDate = (dateInput && dateInput.value) ? dateInput.value : new Date().toISOString().split("T")[0];
+    const chosenDate = (dateInput && dateInput.value) ? dateInput.value : getLocalTodayStr();
     const batchId = "PROV-" + chosenDate;
+    const cbTuesday = document.getElementById("batchModalTuesdayDiscount");
+    const isTuesdayChecked = Boolean(cbTuesday && cbTuesday.checked);
 
     btnConfirmBatch.disabled = true;
     btnConfirmBatch.innerHTML = `<i data-lucide="loader" class="spin"></i> Guardando nuevo pedido...`;
@@ -2962,33 +3939,89 @@ if (btnConfirmBatch) {
       const seenConfirmKeys = new Set();
 
       rowsToFinalize.forEach(r => {
-        const key = `${r.saleId}_${r.code}`;
+        const key = `${r.saleId}_${r.code}_${r.size}`;
         if (seenConfirmKeys.has(key)) return;
         seenConfirmKeys.add(key);
 
-        // Actualizar en memoria local: en el historial como todos en modo pedido
+        if (getStatusSlug(r.estado) === "cancelado") {
+          r.fechaPedidoProveedor = chosenDate;
+          r.idPedidoProveedor = batchId;
+          rowUpdates.push({
+            saleId: r.saleId,
+            code: r.code,
+            size: r.size,
+            changes: {
+              fechaPedidoProveedor: chosenDate,
+              idPedidoProveedor: batchId
+            }
+          });
+          return;
+        }
+
+        const eff = getEffectivePendingFinancials(r, isTuesdayChecked);
+        const qty = eff.qty;
+        const unitPrice = Math.round((Number(r.precioVenta) || 0) / qty);
+        const finalUnitCost = eff.effectiveUnitCost;
+        const finalUnitProfit = Math.max(0, unitPrice - finalUnitCost);
+        const appliedTuesday = Boolean(isTuesdayChecked && !eff.hasCustomCost && eff.baseUnitCost > 0 && finalUnitCost < eff.baseUnitCost);
+        const appliedCustom = Boolean(eff.hasCustomCost);
+
+        // Actualizar en memoria local: en el historial como todos en modo pedido con el costo real pagado
         r.estado = "Pedido";
+        setItemOrderNoticeSent(r, false);
         r.fechaPedidoProveedor = chosenDate;
         r.idPedidoProveedor = batchId;
+        r.costo = finalUnitCost * qty;
+        r.ganancia = finalUnitProfit * qty;
+        r.esCostoCero = (finalUnitCost === 0);
+        r.unitCostOriginal = eff.baseUnitCost;
+        r.descuentoMartesAplicado = appliedTuesday;
+        r.costoEspecialProveedor = appliedCustom;
 
         rowUpdates.push({
           saleId: r.saleId,
           code: r.code,
+          size: r.size,
           changes: {
             estado: "Pedido",
+            avisoPedidoEnviado: false,
             fechaPedidoProveedor: chosenDate,
-            idPedidoProveedor: batchId
+            idPedidoProveedor: batchId,
+            unitCost: finalUnitCost,
+            unitProfit: finalUnitProfit,
+            subtotalCosto: finalUnitCost * qty,
+            subtotalGanancia: finalUnitProfit * qty,
+            esCostoCero: finalUnitCost === 0,
+            unitCostOriginal: eff.baseUnitCost,
+            descuentoMartesAplicado: appliedTuesday,
+            costoEspecialProveedor: appliedCustom
           }
         });
       });
 
       await updateMultipleSaleRows(rowUpdates);
 
+      // Limpiar overrides temporales de los ítems ya finalizados
+      rowsToFinalize.forEach(r => clearPendingCustomCost(r.saleId, r.code, r.size));
+
+      // Solo guardar el descuento del proveedor si el lote incluye productos activos.
+      if (activeRowsToFinalize.length > 0) {
+        if (isTuesdayChecked) {
+          tuesdayBatches.add(chosenDate);
+        } else {
+          tuesdayBatches.delete(chosenDate);
+        }
+        persistTuesdayBatches();
+      }
+
       const m = document.getElementById("modalSupplierBatch");
       if (m) m.hidden = true;
 
-      showToast(`¡Nuevo pedido finalizado! (${rowsToFinalize.length} productos guardados en el historial en modo Pedido para el ${chosenDate}) ✓`);
+      const activeFinalizedUnits = activeRowsToFinalize.reduce((sum, r) => sum + (Number(r.qty) || 1), 0);
+      const cancelledFinalizedUnits = cancelledRows.reduce((sum, r) => sum + (Number(r.qty) || 1), 0);
+      showToast(`¡Lote finalizado! (${activeFinalizedUnits} unidades al proveedor y ${cancelledFinalizedUnits} canceladas asociadas al lote del ${chosenDate}) ✓`);
       applyFilters();
+      renderAnalyticsDashboard(allSaleRows);
     } catch (err) {
       alert("Error al finalizar el pedido al proveedor: " + err.message);
     } finally {
@@ -4785,6 +5818,115 @@ tableBody.addEventListener("click", async e => {
     } catch (error) {
       console.error("No se pudo quitar el ajuste histórico de la planilla:", error);
       alert(`No se pudo quitar el producto: ${error.message}`);
+    }
+    return;
+  }
+
+  const btnOrdered = e.target.closest('[data-action="send-wa-ordered"]');
+  if (btnOrdered) {
+    const isCurrentlyGreen = btnOrdered.classList.contains("phone-order-green");
+    const saleId = btnOrdered.dataset.saleId;
+    const code = btnOrdered.dataset.code;
+    const fusionKey = btnOrdered.dataset.fusionKey;
+    const phone = btnOrdered.dataset.phone;
+    const targetRow = (fusionKey && activeFusedRowsMap.has(fusionKey))
+      ? activeFusedRowsMap.get(fusionKey)
+      : allSaleRows.find(item => item.saleId === saleId && item.code === code);
+    const orderedOrders = targetRow ? getCustomerOrderedOrders(targetRow) : [];
+    if (orderedOrders.length === 0 && targetRow) orderedOrders.push(targetRow);
+
+    if (isCurrentlyGreen && (e.altKey || e.shiftKey)) {
+      e.preventDefault();
+      e.stopPropagation();
+      const resetUpdates = [];
+      orderedOrders.forEach(item => {
+        setItemOrderNoticeSent(item, false);
+        if (item.saleId && item.code) {
+          resetUpdates.push({
+            saleId: item.saleId,
+            code: item.code,
+            changes: { avisoPedidoEnviado: false }
+          });
+        }
+      });
+
+      const orderedButtons = tableBody.querySelectorAll('[data-action="send-wa-ordered"]');
+      orderedButtons.forEach(btn => {
+        const sameOrder = orderedOrders.some(item =>
+          item.saleId === btn.dataset.saleId && item.code === btn.dataset.code
+        );
+        if (sameOrder || (phone && btn.dataset.phone === phone)) {
+          btn.classList.remove("phone-order-green");
+          btn.classList.add("phone-order-orange");
+          btn.title = `Enviar aviso por WhatsApp: pedido solicitado al proveedor (${btn.querySelector("span")?.textContent || ""})`;
+          const oldIcon = btn.querySelector("svg, i");
+          if (oldIcon) {
+            const newIcon = document.createElement("i");
+            newIcon.setAttribute("data-lucide", "message-circle");
+            newIcon.setAttribute("aria-hidden", "true");
+            oldIcon.replaceWith(newIcon);
+          }
+        }
+      });
+      ensureLucideIconsReady();
+      showToast("Aviso de pedido desmarcado (vuelve a naranjo) ✓");
+      if (resetUpdates.length > 0) {
+        updateMultipleSaleRows(resetUpdates).catch(error => {
+          console.error("No se pudo restablecer el aviso de pedido en Firestore:", error);
+          showToast(`No se pudo guardar el cambio: ${error.message}`);
+        });
+      }
+      return;
+    }
+
+    btnOrdered.classList.remove("phone-order-orange");
+    btnOrdered.classList.add("phone-order-green");
+    btnOrdered.title = "Aviso de pedido ya enviado ✓ (Click para volver a abrir WhatsApp)";
+    const oldIcon = btnOrdered.querySelector("svg, i");
+    if (oldIcon) {
+      const newIcon = document.createElement("i");
+      newIcon.setAttribute("data-lucide", "check-check");
+      newIcon.setAttribute("aria-hidden", "true");
+      oldIcon.replaceWith(newIcon);
+    }
+
+    const updates = [];
+    orderedOrders.forEach(item => {
+      setItemOrderNoticeSent(item, true);
+      if (item.saleId && item.code) {
+        updates.push({
+          saleId: item.saleId,
+          code: item.code,
+          changes: { avisoPedidoEnviado: true }
+        });
+      }
+    });
+
+    const orderedButtons = tableBody.querySelectorAll('[data-action="send-wa-ordered"]');
+    orderedButtons.forEach(btn => {
+      const sameOrder = orderedOrders.some(item =>
+        item.saleId === btn.dataset.saleId && item.code === btn.dataset.code
+      );
+      if (sameOrder || (phone && btn.dataset.phone === phone)) {
+        btn.classList.remove("phone-order-orange");
+        btn.classList.add("phone-order-green");
+        btn.title = "Aviso de pedido ya enviado ✓ (Click para volver a abrir WhatsApp)";
+        const icon = btn.querySelector("svg, i");
+        if (icon) {
+          const newIcon = document.createElement("i");
+          newIcon.setAttribute("data-lucide", "check-check");
+          newIcon.setAttribute("aria-hidden", "true");
+          icon.replaceWith(newIcon);
+        }
+      }
+    });
+    ensureLucideIconsReady();
+    showToast("¡Aviso de pedido por WhatsApp registrado como enviado! ✓");
+    if (updates.length > 0) {
+      updateMultipleSaleRows(updates).catch(error => {
+        console.error("No se pudo guardar avisoPedidoEnviado en Firestore:", error);
+        showToast(`No se pudo registrar el aviso: ${error.message}`);
+      });
     }
     return;
   }
