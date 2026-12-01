@@ -382,6 +382,24 @@ function isSupplierOrderPlacedLine(line) {
     .some(statusPart => status.includes(statusPart));
 }
 
+function isUnpaidDeliveredLine(line) {
+  const saleAmount = getLineSaleAmount(line);
+  if (
+    String(line.estado || "").toLowerCase().trim() !== "entregado" ||
+    line.pagado === true ||
+    saleAmount <= 0
+  ) {
+    return false;
+  }
+
+  const paidAmount = getFiniteNumber(line.montoPagado);
+  if (paidAmount !== null && paidAmount >= saleAmount) return false;
+
+  const pendingBalance = getFiniteNumber(line.saldoPendiente);
+  if (pendingBalance !== null) return pendingBalance > 0;
+  return true;
+}
+
 function getLineProfit(line) {
   const subtotalProfit = getFiniteNumber(line.subtotalGanancia);
   if (subtotalProfit !== null) return subtotalProfit;
@@ -411,12 +429,12 @@ function getMonthlySalesSummary(monthKey) {
         const batchKey = line.fechaPedidoProveedor || line.saleId;
         if (isSupplierOrderPlacedLine(line) && batchKey) {
           if (!result.supplierBatches.has(batchKey)) {
-            result.supplierBatches.set(batchKey, { hasUnpaidLine: false, sales: 0, baseCost: 0 });
+            result.supplierBatches.set(batchKey, { hasUnpaidDeliveredLine: false, sales: 0, baseCost: 0 });
           }
           const batch = result.supplierBatches.get(batchKey);
           batch.sales += getLineSaleAmount(line);
           batch.baseCost += getLineSupplierCost(line);
-          if (line.pagado !== true) batch.hasUnpaidLine = true;
+          if (isUnpaidDeliveredLine(line)) batch.hasUnpaidDeliveredLine = true;
         }
       }
 
@@ -433,8 +451,8 @@ function getMonthlySalesSummary(monthKey) {
     supplierBatches: new Map()
   });
 
-  for (const [batchKey, batch] of summary.supplierBatches) {
-    if (!batch.hasUnpaidLine) continue;
+  for (const batch of summary.supplierBatches.values()) {
+    if (!batch.hasUnpaidDeliveredLine) continue;
     const minShipping = getFiniteNumber(balancesConfig.envioGratisMinimo) ?? 120000;
     const shippingFee = batch.baseCost > 0 && batch.baseCost < minShipping
       ? (getFiniteNumber(balancesConfig.costoEnvioFijo) ?? 6000)
@@ -606,6 +624,9 @@ function renderUI() {
 
   const balance = calculatePeriodBalance();
   const salesSummary = getMonthlySalesSummary(currentMonthFilter);
+  const outstandingOrdersSummary = currentMonthFilter === "ALL"
+    ? salesSummary
+    : getMonthlySalesSummary("ALL");
 
   // 1. Barra de Métricas Superiores
   const kpiBaseProfit = document.getElementById("kpiBaseProfit");
@@ -633,13 +654,13 @@ function renderUI() {
   const outstandingOrdersValue = document.getElementById("monthlyOutstandingOrdersValue");
   const outstandingOrdersDescription = document.getElementById("monthlyOutstandingOrdersDescription");
   if (outstandingOrdersValue) {
-    outstandingOrdersValue.textContent = formatCLP(salesSummary.outstandingAmount);
+    outstandingOrdersValue.textContent = formatCLP(outstandingOrdersSummary.outstandingAmount);
   }
   if (outstandingOrdersDescription) {
-    const orderLabel = salesSummary.ordersWithBalance === 1 ? "pedido de proveedor" : "pedidos de proveedor";
-    outstandingOrdersDescription.textContent = salesSummary.ordersWithBalance > 0
-      ? `${salesSummary.ordersWithBalance} ${orderLabel} con al menos una venta impaga. Se excluyen perfumes aún no pedidos.`
-      : "No hay pedidos de proveedor con ventas impagas en este período.";
+    const orderLabel = outstandingOrdersSummary.ordersWithBalance === 1 ? "pedido de proveedor" : "pedidos de proveedor";
+    outstandingOrdersDescription.textContent = outstandingOrdersSummary.ordersWithBalance > 0
+      ? `${outstandingOrdersSummary.ordersWithBalance} ${orderLabel} con al menos una venta entregada con saldo pendiente en todos los períodos.`
+      : "No hay pedidos de proveedor con ventas entregadas con saldo pendiente.";
   }
 
   const partnerBaseShare = document.getElementById("partnerBaseShare");
