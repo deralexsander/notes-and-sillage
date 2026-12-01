@@ -702,8 +702,9 @@ i[data-lucide] {
   flex-shrink: 0;
 }
 
-/* Estado Recepcionado: Pendiente de aviso WhatsApp (Naranjo) */
-.phone-link.phone-received-orange {
+/* Avisos WhatsApp pendientes (Naranjo) */
+.phone-link.phone-received-orange,
+.phone-link.phone-order-orange {
   color: #ffffff !important;
   background: linear-gradient(135deg, #f97316 0%, #ea580c 100%) !important;
   border: 1px solid #c2410c !important;
@@ -713,7 +714,8 @@ i[data-lucide] {
   animation: pulse-orange-subtle 2s infinite ease-in-out;
 }
 
-.phone-link.phone-received-orange:hover {
+.phone-link.phone-received-orange:hover,
+.phone-link.phone-order-orange:hover {
   background: linear-gradient(135deg, #ea580c 0%, #c2410c 100%) !important;
   border-color: #9a3412 !important;
   color: #ffffff !important;
@@ -722,12 +724,15 @@ i[data-lucide] {
 }
 
 .phone-link.phone-received-orange i,
-.phone-link.phone-received-orange svg {
+.phone-link.phone-received-orange svg,
+.phone-link.phone-order-orange i,
+.phone-link.phone-order-orange svg {
   color: #ffffff !important;
 }
 
-/* Estado Recepcionado: Aviso WhatsApp ya enviado (Verde) */
-.phone-link.phone-received-green {
+/* Avisos WhatsApp enviados (Verde) */
+.phone-link.phone-received-green,
+.phone-link.phone-order-green {
   color: #ffffff !important;
   background: linear-gradient(135deg, #16a34a 0%, #15803d 100%) !important;
   border: 1px solid #166534 !important;
@@ -736,7 +741,8 @@ i[data-lucide] {
   cursor: pointer;
 }
 
-.phone-link.phone-received-green:hover {
+.phone-link.phone-received-green:hover,
+.phone-link.phone-order-green:hover {
   background: linear-gradient(135deg, #15803d 0%, #14532d 100%) !important;
   border-color: #14532d !important;
   color: #ffffff !important;
@@ -745,7 +751,9 @@ i[data-lucide] {
 }
 
 .phone-link.phone-received-green i,
-.phone-link.phone-received-green svg {
+.phone-link.phone-received-green svg,
+.phone-link.phone-order-green i,
+.phone-link.phone-order-green svg {
   color: #ffffff !important;
 }
 
@@ -914,13 +922,15 @@ i[data-lucide] {
   color: #ffffff;
 }
 
-[data-theme="dark"] .phone-link.phone-received-orange {
+[data-theme="dark"] .phone-link.phone-received-orange,
+[data-theme="dark"] .phone-link.phone-order-orange {
   background: linear-gradient(135deg, #f97316 0%, #ea580c 100%) !important;
   border-color: #fb923c !important;
   color: #ffffff !important;
 }
 
-[data-theme="dark"] .phone-link.phone-received-green {
+[data-theme="dark"] .phone-link.phone-received-green,
+[data-theme="dark"] .phone-link.phone-order-green {
   background: linear-gradient(135deg, #16a34a 0%, #15803d 100%) !important;
   border-color: #4ade80 !important;
   color: #ffffff !important;

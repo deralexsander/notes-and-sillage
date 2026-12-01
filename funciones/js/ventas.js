@@ -21,7 +21,7 @@ import {
   saveGasto,
   deleteGasto,
   DEFAULT_BALANCES_CONFIG
-} from "./firebase-config.js";
+} from "./firebase-config.js?v=20261201_order_notice";
 
 let allSaleRows = [];
 let catalogProducts = [];
@@ -905,6 +905,35 @@ function getCustomerReceivedOrders(targetRow) {
   return uniqueMatches;
 }
 
+function getCustomerOrderedOrders(targetRow) {
+  if (!targetRow) return [];
+  const pool = Array.isArray(allSaleRows) && allSaleRows.length > 0 ? allSaleRows : [targetRow];
+  let matches = pool.filter(r =>
+    getStatusSlug(r.estado) === "pedido" && isSameCustomer(r, targetRow)
+  );
+
+  if (matches.length === 0 && getStatusSlug(targetRow.estado) === "pedido") {
+    matches = [targetRow];
+  }
+
+  if (targetRow.isFused && Array.isArray(targetRow.items)) {
+    targetRow.items.forEach(item => {
+      if (getStatusSlug(item.estado) === "pedido" &&
+        !matches.some(match => match.saleId === item.saleId && match.code === item.code)) {
+        matches.push({ ...targetRow, ...item });
+      }
+    });
+  }
+
+  const seen = new Set();
+  return matches.filter(item => {
+    const key = `${item.saleId || ""}_${item.code || ""}_${item.fragrance || ""}_${item.size || ""}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 // Construir texto de notificación de pedido recepcionado para WhatsApp
 function buildReceivedOrderMessage(row, receivedList) {
   const rawName = (row.clientName || "").trim();
@@ -946,6 +975,29 @@ ${linesList}
 En el transcurso de la semana nos pondremos en contacto contigo para su entrega. ¡Muchas gracias por tu preferencia!`;
 }
 
+function buildOrderedOrderMessage(row, orderedList) {
+  const rawName = (row.clientName || "").trim();
+  const firstName = (rawName && rawName.toLowerCase() !== "cliente") ? rawName.split(" ")[0] : "";
+  const greeting = firstName
+    ? `¡Hola ${firstName}! Te saludamos de Notes & Sillage.`
+    : `¡Hola! Te saludamos de Notes & Sillage.`;
+  const list = (orderedList && orderedList.length > 0) ? orderedList : getCustomerOrderedOrders(row);
+  const linesList = list.map(item => {
+    const codeStr = (item.code && item.code !== "-") ? `[${item.code}] ` : "";
+    const sizeStr = item.size ? ` (${item.size})` : "";
+    const qtyStr = (item.qty && item.qty > 1) ? ` x${item.qty}` : "";
+    return `• ${codeStr}${item.fragrance || "Perfume solicitado"}${sizeStr}${qtyStr}`;
+  }).join("\n");
+  const orderLabel = list.length > 1 ? "Tus pedidos ya fueron solicitados" : "Tu pedido ya fue solicitado";
+
+  return `${greeting}
+
+${orderLabel} exitosamente al proveedor. Este es el resumen:
+${linesList || "• Tu perfume solicitado"}
+
+Te mantendremos al tanto cuando lo tengamos en recepción. ¡Muchas gracias por tu preferencia!`;
+}
+
 // Verificar y guardar si ya se envió el aviso de recepción
 function isItemReceivedNoticeSent(item) {
   if (!item) return false;
@@ -981,6 +1033,40 @@ function setItemReceivedNoticeSent(item, sent = true) {
   }
 }
 
+function isItemOrderNoticeSent(item) {
+  if (!item) return false;
+  if (typeof item.avisoPedidoEnviado === "boolean") return item.avisoPedidoEnviado;
+  if (item.saleId && item.code) {
+    const key = `notes_wa_ordered_sent_${item.saleId}_${item.code}`;
+    try {
+      if (localStorage.getItem(key) === "true") return true;
+    } catch (e) {}
+  }
+  return false;
+}
+
+function setItemOrderNoticeSent(item, sent = true) {
+  if (!item) return;
+  item.avisoPedidoEnviado = sent;
+  if (Array.isArray(allSaleRows)) {
+    allSaleRows.forEach(row => {
+      if (item.saleId && item.code && row.saleId === item.saleId && row.code === item.code) {
+        row.avisoPedidoEnviado = sent;
+      }
+    });
+  }
+  if (item.saleId && item.code) {
+    const key = `notes_wa_ordered_sent_${item.saleId}_${item.code}`;
+    try {
+      if (sent) {
+        localStorage.setItem(key, "true");
+      } else {
+        localStorage.removeItem(key);
+      }
+    } catch (e) {}
+  }
+}
+
 function isRowReceivedNoticeSent(row) {
   if (!row) return false;
   if (Array.isArray(row.items) && row.items.length > 0) {
@@ -994,6 +1080,15 @@ function isRowReceivedNoticeSent(row) {
     return custReceived.every(it => isItemReceivedNoticeSent(it));
   }
   return isItemReceivedNoticeSent(row);
+}
+
+function isRowOrderNoticeSent(row) {
+  if (!row) return false;
+  const customerOrders = getCustomerOrderedOrders(row);
+  if (customerOrders.length > 0) {
+    return customerOrders.every(item => isItemOrderNoticeSent(item));
+  }
+  return isItemOrderNoticeSent(row);
 }
 
 function renderPhoneCell(phone, row) {
@@ -1064,7 +1159,30 @@ function renderPhoneCell(phone, row) {
     }
   }
 
-  // 3. Caso Normal (Enlace estándar de WhatsApp)
+  // 3. Caso Pedido al proveedor (Naranjo si el aviso está pendiente, Verde si ya se envió)
+  const isOrdered = row && (statusSlug === "pedido" ||
+    (Array.isArray(row.items) && row.items.some(item => getStatusSlug(item.estado) === "pedido")));
+  if (isOrdered) {
+    const orderedOrders = getCustomerOrderedOrders(row);
+    const noticeText = buildOrderedOrderMessage(row, orderedOrders);
+    const waUrl = `https://wa.me/${waDigits}?text=${encodeURIComponent(noticeText)}`;
+    const isSent = isRowOrderNoticeSent(row);
+    const fusionAttr = row.fusionKey ? `data-fusion-key="${escapeAttr(row.fusionKey)}"` : "";
+    const phoneAttr = `data-phone="${escapeAttr(phone)}"`;
+    const saleIdAttr = row.saleId ? `data-sale-id="${escapeAttr(row.saleId)}"` : "";
+    const codeAttr = row.code ? `data-code="${escapeAttr(row.code)}"` : "";
+    const orderCount = orderedOrders.length || 1;
+    const orderLabel = orderCount > 1 ? `${orderCount} pedidos solicitados al proveedor` : "pedido solicitado al proveedor";
+
+    return `
+      <a href="${waUrl}" target="_blank" rel="noopener noreferrer" class="phone-link phone-order-${isSent ? "green" : "orange"}" data-action="send-wa-ordered" ${saleIdAttr} ${codeAttr} ${fusionAttr} ${phoneAttr} title="${isSent ? "Aviso de pedido ya enviado" : `Enviar aviso por WhatsApp: ${orderLabel}`} (${shortDisplay})">
+        <i data-lucide="${isSent ? "check-check" : "message-circle"}" aria-hidden="true"></i>
+        <span>${shortDisplay}</span>
+      </a>
+    `;
+  }
+
+  // 4. Caso Normal (Enlace estándar de WhatsApp)
   const waUrl = `https://wa.me/${waDigits}`;
   return `
     <a href="${waUrl}" target="_blank" rel="noopener noreferrer" class="phone-link" title="Abrir WhatsApp con ${phone}">
@@ -1293,6 +1411,9 @@ async function loadSales() {
           ganancia: subtotalGanancia,
           estado: item.estado || estadoGeneral,
           avisoRecepcionEnviado: Boolean(item.avisoRecepcionEnviado === true || isItemReceivedNoticeSent({ saleId: sale.id, code: item.code })),
+          avisoPedidoEnviado: typeof item.avisoPedidoEnviado === "boolean"
+            ? item.avisoPedidoEnviado
+            : isItemOrderNoticeSent({ saleId: sale.id, code: item.code }),
           pagado: (typeof item.pagado === "boolean" ? item.pagado : pagadoGeneral) || (typeof item.montoPagado === "number" && item.montoPagado >= subtotalVenta && subtotalVenta > 0),
           montoPagado: typeof item.montoPagado === "number" ? item.montoPagado : ((typeof item.pagado === "boolean" ? item.pagado : pagadoGeneral) ? subtotalVenta : 0),
           saldoPendiente: typeof item.saldoPendiente === "number" ? item.saldoPendiente : Math.max(0, subtotalVenta - (typeof item.montoPagado === "number" ? item.montoPagado : ((typeof item.pagado === "boolean" ? item.pagado : pagadoGeneral) ? subtotalVenta : 0))),
@@ -2995,6 +3116,14 @@ tableBody.addEventListener("change", async event => {
         if (rowObj) setItemReceivedNoticeSent(rowObj, false);
       }
     }
+    if (newSlug === "pedido") {
+      if (fusionKey && activeFusedRowsMap.has(fusionKey)) {
+        (activeFusedRowsMap.get(fusionKey).items || []).forEach(it => setItemOrderNoticeSent(it, false));
+      } else {
+        const rowObj = allSaleRows.find(r => r.saleId === saleId && r.code === code);
+        if (rowObj) setItemOrderNoticeSent(rowObj, false);
+      }
+    }
 
     const tr = target.closest("tr");
     if (tr) {
@@ -3025,6 +3154,10 @@ tableBody.addEventListener("change", async event => {
           updateFields.avisoRecepcionEnviado = false;
           it.avisoRecepcionEnviado = false;
         }
+        if (newSlug === "pedido") {
+          updateFields.avisoPedidoEnviado = false;
+          it.avisoPedidoEnviado = false;
+        }
         if (newSlug === "pedido" && !it.fechaPedidoProveedor) {
           const siblingWithBatch = allSaleRows.find(r => r.saleId === it.saleId && r.fechaPedidoProveedor);
           if (siblingWithBatch) {
@@ -3040,6 +3173,9 @@ tableBody.addEventListener("change", async event => {
           inAll.estado = newStatus;
           if (newSlug === "recepcionado") {
             inAll.avisoRecepcionEnviado = false;
+          }
+          if (newSlug === "pedido") {
+            inAll.avisoPedidoEnviado = false;
           }
           if (updateFields.fechaPedidoProveedor) {
             inAll.fechaPedidoProveedor = updateFields.fechaPedidoProveedor;
@@ -3072,6 +3208,9 @@ tableBody.addEventListener("change", async event => {
     if (newSlug === "recepcionado") {
       updateFields.avisoRecepcionEnviado = false;
     }
+    if (newSlug === "pedido") {
+      updateFields.avisoPedidoEnviado = false;
+    }
 
     // Si se pasa a Pedido y no tiene fechaPedidoProveedor, heredar lote de algún ítem hermano de la misma venta
     if (newSlug === "pedido") {
@@ -3093,6 +3232,9 @@ tableBody.addEventListener("change", async event => {
         r.estado = newStatus;
         if (newSlug === "recepcionado") {
           r.avisoRecepcionEnviado = false;
+        }
+        if (newSlug === "pedido") {
+          r.avisoPedidoEnviado = false;
         }
         if (updateFields.fechaPedidoProveedor) {
           r.fechaPedidoProveedor = updateFields.fechaPedidoProveedor;
@@ -3826,6 +3968,7 @@ if (btnConfirmBatch) {
 
         // Actualizar en memoria local: en el historial como todos en modo pedido con el costo real pagado
         r.estado = "Pedido";
+        setItemOrderNoticeSent(r, false);
         r.fechaPedidoProveedor = chosenDate;
         r.idPedidoProveedor = batchId;
         r.costo = finalUnitCost * qty;
@@ -3841,6 +3984,7 @@ if (btnConfirmBatch) {
           size: r.size,
           changes: {
             estado: "Pedido",
+            avisoPedidoEnviado: false,
             fechaPedidoProveedor: chosenDate,
             idPedidoProveedor: batchId,
             unitCost: finalUnitCost,
@@ -5674,6 +5818,115 @@ tableBody.addEventListener("click", async e => {
     } catch (error) {
       console.error("No se pudo quitar el ajuste histórico de la planilla:", error);
       alert(`No se pudo quitar el producto: ${error.message}`);
+    }
+    return;
+  }
+
+  const btnOrdered = e.target.closest('[data-action="send-wa-ordered"]');
+  if (btnOrdered) {
+    const isCurrentlyGreen = btnOrdered.classList.contains("phone-order-green");
+    const saleId = btnOrdered.dataset.saleId;
+    const code = btnOrdered.dataset.code;
+    const fusionKey = btnOrdered.dataset.fusionKey;
+    const phone = btnOrdered.dataset.phone;
+    const targetRow = (fusionKey && activeFusedRowsMap.has(fusionKey))
+      ? activeFusedRowsMap.get(fusionKey)
+      : allSaleRows.find(item => item.saleId === saleId && item.code === code);
+    const orderedOrders = targetRow ? getCustomerOrderedOrders(targetRow) : [];
+    if (orderedOrders.length === 0 && targetRow) orderedOrders.push(targetRow);
+
+    if (isCurrentlyGreen && (e.altKey || e.shiftKey)) {
+      e.preventDefault();
+      e.stopPropagation();
+      const resetUpdates = [];
+      orderedOrders.forEach(item => {
+        setItemOrderNoticeSent(item, false);
+        if (item.saleId && item.code) {
+          resetUpdates.push({
+            saleId: item.saleId,
+            code: item.code,
+            changes: { avisoPedidoEnviado: false }
+          });
+        }
+      });
+
+      const orderedButtons = tableBody.querySelectorAll('[data-action="send-wa-ordered"]');
+      orderedButtons.forEach(btn => {
+        const sameOrder = orderedOrders.some(item =>
+          item.saleId === btn.dataset.saleId && item.code === btn.dataset.code
+        );
+        if (sameOrder || (phone && btn.dataset.phone === phone)) {
+          btn.classList.remove("phone-order-green");
+          btn.classList.add("phone-order-orange");
+          btn.title = `Enviar aviso por WhatsApp: pedido solicitado al proveedor (${btn.querySelector("span")?.textContent || ""})`;
+          const oldIcon = btn.querySelector("svg, i");
+          if (oldIcon) {
+            const newIcon = document.createElement("i");
+            newIcon.setAttribute("data-lucide", "message-circle");
+            newIcon.setAttribute("aria-hidden", "true");
+            oldIcon.replaceWith(newIcon);
+          }
+        }
+      });
+      ensureLucideIconsReady();
+      showToast("Aviso de pedido desmarcado (vuelve a naranjo) ✓");
+      if (resetUpdates.length > 0) {
+        updateMultipleSaleRows(resetUpdates).catch(error => {
+          console.error("No se pudo restablecer el aviso de pedido en Firestore:", error);
+          showToast(`No se pudo guardar el cambio: ${error.message}`);
+        });
+      }
+      return;
+    }
+
+    btnOrdered.classList.remove("phone-order-orange");
+    btnOrdered.classList.add("phone-order-green");
+    btnOrdered.title = "Aviso de pedido ya enviado ✓ (Click para volver a abrir WhatsApp)";
+    const oldIcon = btnOrdered.querySelector("svg, i");
+    if (oldIcon) {
+      const newIcon = document.createElement("i");
+      newIcon.setAttribute("data-lucide", "check-check");
+      newIcon.setAttribute("aria-hidden", "true");
+      oldIcon.replaceWith(newIcon);
+    }
+
+    const updates = [];
+    orderedOrders.forEach(item => {
+      setItemOrderNoticeSent(item, true);
+      if (item.saleId && item.code) {
+        updates.push({
+          saleId: item.saleId,
+          code: item.code,
+          changes: { avisoPedidoEnviado: true }
+        });
+      }
+    });
+
+    const orderedButtons = tableBody.querySelectorAll('[data-action="send-wa-ordered"]');
+    orderedButtons.forEach(btn => {
+      const sameOrder = orderedOrders.some(item =>
+        item.saleId === btn.dataset.saleId && item.code === btn.dataset.code
+      );
+      if (sameOrder || (phone && btn.dataset.phone === phone)) {
+        btn.classList.remove("phone-order-orange");
+        btn.classList.add("phone-order-green");
+        btn.title = "Aviso de pedido ya enviado ✓ (Click para volver a abrir WhatsApp)";
+        const icon = btn.querySelector("svg, i");
+        if (icon) {
+          const newIcon = document.createElement("i");
+          newIcon.setAttribute("data-lucide", "check-check");
+          newIcon.setAttribute("aria-hidden", "true");
+          icon.replaceWith(newIcon);
+        }
+      }
+    });
+    ensureLucideIconsReady();
+    showToast("¡Aviso de pedido por WhatsApp registrado como enviado! ✓");
+    if (updates.length > 0) {
+      updateMultipleSaleRows(updates).catch(error => {
+        console.error("No se pudo guardar avisoPedidoEnviado en Firestore:", error);
+        showToast(`No se pudo registrar el aviso: ${error.message}`);
+      });
     }
     return;
   }

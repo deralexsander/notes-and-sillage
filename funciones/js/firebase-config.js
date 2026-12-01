@@ -583,6 +583,9 @@ export async function updateMultipleSaleRows(rowUpdates) {
           if (ch.avisoRecepcionEnviado !== undefined && !Array.isArray(data.items)) {
             rootChanges.avisoRecepcionEnviado = ch.avisoRecepcionEnviado;
           }
+          if (ch.avisoPedidoEnviado !== undefined && !Array.isArray(data.items)) {
+            rootChanges.avisoPedidoEnviado = ch.avisoPedidoEnviado;
+          }
         }
 
         const updateObj = {
@@ -734,6 +737,9 @@ export async function updateFullSaleRow(saleId, oldCode, updatedData) {
           avisoRecepcionEnviado: ((it.estado || "").toLowerCase().trim() !== "recepcionado" && (estado || "").toLowerCase().trim() === "recepcionado")
             ? false
             : (it.avisoRecepcionEnviado || false),
+          avisoPedidoEnviado: ((it.estado || "").toLowerCase().trim() !== "pedido" && (estado || "").toLowerCase().trim() === "pedido")
+            ? false
+            : (it.avisoPedidoEnviado || false),
           pagado: pagado,
           confirmado: confirmado
         };
@@ -754,6 +760,7 @@ export async function updateFullSaleRow(saleId, oldCode, updatedData) {
         subtotalCosto: unitCost * qty,
         subtotalGanancia: unitProfit * qty,
         estado: estado,
+        avisoPedidoEnviado: false,
         pagado: pagado,
         confirmado: confirmado
       });
@@ -881,6 +888,7 @@ export async function updateSaleWithMultipleItems(saleId, customerData, itemsLis
         pagado: it.pagado !== false,
         confirmado: it.confirmado !== false,
         avisoRecepcionEnviado: it.avisoRecepcionEnviado || false,
+        avisoPedidoEnviado: it.avisoPedidoEnviado || false,
         ...(it.fechaPedidoProveedor ? { fechaPedidoProveedor: it.fechaPedidoProveedor } : {}),
         ...(it.idPedidoProveedor ? { idPedidoProveedor: it.idPedidoProveedor } : {}),
         ...(typeof it.montoPagado === "number" ? { montoPagado: it.montoPagado } : {}),
