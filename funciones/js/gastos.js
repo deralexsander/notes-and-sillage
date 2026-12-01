@@ -364,14 +364,6 @@ function getLineSaleAmount(line) {
   return (getFiniteNumber(line.unitPrice) || 0) * quantity;
 }
 
-function getLineSupplierCost(line) {
-  const subtotalCost = getFiniteNumber(line.subtotalCosto ?? line.subtotalCost ?? line.costo);
-  if (subtotalCost !== null) return subtotalCost;
-
-  const quantity = getFiniteNumber(line.qty) || 1;
-  return (getFiniteNumber(line.unitCost) || 0) * quantity;
-}
-
 function isProfitEligibleLine(line) {
   return line.pagado === true;
 }
@@ -382,22 +374,23 @@ function isSupplierOrderPlacedLine(line) {
     .some(statusPart => status.includes(statusPart));
 }
 
-function isUnpaidDeliveredLine(line) {
+function getLinePendingBalance(line) {
   const saleAmount = getLineSaleAmount(line);
   if (
     String(line.estado || "").toLowerCase().trim() !== "entregado" ||
     line.pagado === true ||
     saleAmount <= 0
   ) {
-    return false;
+    return 0;
   }
 
-  const paidAmount = getFiniteNumber(line.montoPagado);
-  if (paidAmount !== null && paidAmount >= saleAmount) return false;
-
   const pendingBalance = getFiniteNumber(line.saldoPendiente);
-  if (pendingBalance !== null) return pendingBalance > 0;
-  return true;
+  if (pendingBalance !== null) return Math.max(0, pendingBalance);
+
+  const paidAmount = getFiniteNumber(line.montoPagado);
+  return paidAmount !== null
+    ? Math.max(0, saleAmount - paidAmount)
+    : saleAmount;
 }
 
 function getLineProfit(line) {
@@ -429,12 +422,10 @@ function getMonthlySalesSummary(monthKey) {
         const batchKey = line.fechaPedidoProveedor || line.saleId;
         if (isSupplierOrderPlacedLine(line) && batchKey) {
           if (!result.supplierBatches.has(batchKey)) {
-            result.supplierBatches.set(batchKey, { hasUnpaidDeliveredLine: false, sales: 0, baseCost: 0 });
+            result.supplierBatches.set(batchKey, { pendingBalance: 0 });
           }
           const batch = result.supplierBatches.get(batchKey);
-          batch.sales += getLineSaleAmount(line);
-          batch.baseCost += getLineSupplierCost(line);
-          if (isUnpaidDeliveredLine(line)) batch.hasUnpaidDeliveredLine = true;
+          batch.pendingBalance += getLinePendingBalance(line);
         }
       }
 
@@ -452,12 +443,8 @@ function getMonthlySalesSummary(monthKey) {
   });
 
   for (const batch of summary.supplierBatches.values()) {
-    if (!batch.hasUnpaidDeliveredLine) continue;
-    const minShipping = getFiniteNumber(balancesConfig.envioGratisMinimo) ?? 120000;
-    const shippingFee = batch.baseCost > 0 && batch.baseCost < minShipping
-      ? (getFiniteNumber(balancesConfig.costoEnvioFijo) ?? 6000)
-      : 0;
-    summary.outstandingAmount += batch.sales - batch.baseCost - shippingFee;
+    if (batch.pendingBalance <= 0) continue;
+    summary.outstandingAmount += batch.pendingBalance;
     summary.ordersWithBalance += 1;
   }
 
