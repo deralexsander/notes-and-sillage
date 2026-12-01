@@ -48,22 +48,6 @@ const dayNames = [
   "Domingo", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"
 ];
 
-// Control de lotes con Descuento de Proveedor los Martes (10%)
-function getSavedTuesdayBatches() {
-  try {
-    const raw = localStorage.getItem("notes_tuesday_batches");
-    return new Set(raw ? JSON.parse(raw) : ["2026-11-18", "2026-11-17"]);
-  } catch (e) {
-    return new Set(["2026-11-18", "2026-11-17"]);
-  }
-}
-
-function persistTuesdayBatches(batchesSet) {
-  try {
-    localStorage.setItem("notes_tuesday_batches", JSON.stringify([...batchesSet]));
-  } catch (e) {}
-}
-
 // Control de acordeones colapsados / expandidos por interacción del usuario
 const userExpandedCards = new Set();
 const userCollapsedCards = new Set();
@@ -143,9 +127,23 @@ function isValidOrderDate(date) {
   return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
 }
 
+function getSavedTuesdayBatches() {
+  const defaultBatches = ["2026-11-18", "2026-11-17"];
+  try {
+    const raw = localStorage.getItem("notes_tuesday_batches");
+    const parsed = raw ? JSON.parse(raw) : defaultBatches;
+    return new Set(Array.isArray(parsed) ? parsed : defaultBatches);
+  } catch (error) {
+    console.warn("No se pudieron leer los lotes con descuento de martes:", error);
+    return new Set(defaultBatches);
+  }
+}
+
+const tuesdayBatches = getSavedTuesdayBatches();
+
 /**
  * Procesa las ventas registradas en Firestore y construye los lotes
- * de pedidos al proveedor realizados desde el 09-11-2026 en adelante.
+ * de pedidos al proveedor realizados desde el 18-11-2026 en adelante.
  */
 function buildOrdersFromSales(salesList) {
   if (!Array.isArray(salesList) || salesList.length === 0) return [];
@@ -171,7 +169,7 @@ function buildOrdersFromSales(salesList) {
       const isOrdered = slug === "pedido" || slug === "entregado" || slug === "recibido" || slug === "recepcionado" || slug === "encamino" || (slug === "cancelado" && hasSupplierBatch);
       if (!isOrdered) return;
 
-      // Extraer fecha original de la venta para respetar el corte histórico (<= 2026-11-08)
+      // Extraer fecha original de la venta para respetar el corte histórico (<= 2026-11-17)
       let saleDateStr = "";
       if (sale.fechaISO) {
         saleDateStr = sale.fechaISO.slice(0, 10);
@@ -183,13 +181,14 @@ function buildOrdersFromSales(salesList) {
           saleDateStr = `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
         }
       }
-      if (saleDateStr && saleDateStr <= "2026-11-08" && !hasSupplierBatch) return;
+      if (saleDateStr && saleDateStr <= "2026-11-17" && !hasSupplierBatch) return;
 
       // Obtener fecha del lote o de la venta
       const batchDate = item.fechaPedidoProveedor || sale.fechaPedidoProveedor || saleDateStr;
 
-      // Las ventas del 08-11-2026 hacia atrás ya están registradas en BASE_HISTORIAL_PEDIDOS
-      if (!isValidOrderDate(batchDate) || batchDate <= "2026-11-08") return;
+      // Las ventas registradas en BASE_HISTORIAL_PEDIDOS (hasta 17-11-2026) no se duplican
+      if (!isValidOrderDate(batchDate) || batchDate <= "2026-11-17") return;
+      if (BASE_HISTORIAL_PEDIDOS.some(o => o.date === batchDate)) return;
 
       const qty = Number(item.qty) || 1;
       const isCancelled = slug === "cancelado";
@@ -243,11 +242,10 @@ function buildOrdersFromSales(salesList) {
     batchesMap[r.batchDate].push(r);
   });
 
-  const tuesdayBatches = getSavedTuesdayBatches();
   const getNumCfg = (v, fb) => (v !== undefined && v !== null && v !== "" && Number.isFinite(Number(v))) ? Number(v) : fb;
-  const discountPct = getNumCfg(currentBalancesConfig?.descuentoMartesPorcentaje, 10);
   const minShipping = getNumCfg(currentBalancesConfig?.envioGratisMinimo, 120000);
   const shippingFeeAmt = getNumCfg(currentBalancesConfig?.costoEnvioFijo, 6000);
+  const discountPct = getNumCfg(currentBalancesConfig?.descuentoMartesPorcentaje, 10);
 
   // Determinar número correlativo de pedidos por mes partiendo de los base
   const baseCountByMonth = {};
@@ -630,7 +628,7 @@ function renderOrdersView() {
           </div>
         </div>
         <div class="order-card-body">
-          <!-- Desglose Financiero con Editor de Descuento Martes 10% -->
+          <!-- Desglose financiero del pedido -->
           <div class="order-financial-breakdown-bar">
             <div class="order-breakdown-item">
               <span class="breakdown-label">Base</span>
@@ -782,7 +780,7 @@ renderOrdersView();
 
 // 3. Sincronización cruzada por eventos locales (si ventas.html actualiza en otra pestaña)
 window.addEventListener("storage", (e) => {
-  if (e.key === "notes_sales_updated" || e.key === "notes_tuesday_batches") {
+  if (e.key === "notes_sales_updated") {
     getSalesHistory().then(sales => refreshAllOrders(sales));
   }
 });
@@ -804,31 +802,6 @@ if (monthFilterChipsEl) {
     renderOrdersView();
   });
 }
-
-// Event Listener: Editor de Check Descuento Martes 10%
-document.addEventListener("change", (e) => {
-  const toggle = e.target.closest(".check-tuesday-toggle");
-  if (!toggle) return;
-
-  const batchKey = toggle.dataset.batchKey;
-  if (!batchKey) return;
-
-  const tuesdayBatches = getSavedTuesdayBatches();
-  if (toggle.checked) {
-    tuesdayBatches.add(batchKey);
-  } else {
-    tuesdayBatches.delete(batchKey);
-  }
-  persistTuesdayBatches(tuesdayBatches);
-
-  // Sincronizar con otras pestañas
-  try {
-    localStorage.setItem("notes_sales_updated", Date.now().toString());
-  } catch (err) {}
-
-  // Recalcular y re-renderizar manteniendo datos
-  refreshAllOrders(liveSalesList);
-});
 
 // Event Listener: Acordeones de pedidos (colapsar / desplegar tarjeta)
 document.addEventListener("click", e => {
