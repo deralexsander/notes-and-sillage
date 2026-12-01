@@ -495,7 +495,7 @@
       </div>
       <div class="modal-batch-body" style="padding: 12px 0;">
         <p style="font-size: 0.86rem; color: var(--text-muted); margin-bottom: 12px; line-height: 1.4;">
-          Resumen consolidado de perfumes pendientes. Pasa a <strong style="color: #ea580c;">Carrito</strong> cada perfume a medida que lo agregues en el proveedor. Puedes editar el costo unitario si algún perfume tiene un descuento mayor, y los marcados como <strong style="color: #16a34a;">Regalo / Canje ($0)</strong> aparecen separados para no pedirlos como pagados.
+          Resumen consolidado de perfumes pendientes. Pasa a <strong style="color: #ea580c;">Carrito</strong> cada perfume a medida que lo agregues en el proveedor. Puedes editar el costo unitario si algún perfume tiene un descuento mayor; los regalos/canjes ($0) aparecen separados. Los cancelados se muestran en este mismo resumen, se cuentan aparte y no suman al total proveedor.
         </p>
 
         <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap;">
@@ -527,7 +527,7 @@
         <!-- Barra de contadores -->
         <div class="batch-summary-stats-bar">
           <div class="batch-stat-item">
-            <span class="stat-label">Total Perfumes:</span>
+            <span class="stat-label">Por pedir:</span>
             <span id="batchModalTotalUnits" class="stat-value">0 un.</span>
           </div>
           <div class="batch-stat-divider"></div>
@@ -539,6 +539,11 @@
           <div class="batch-stat-item">
             <span class="stat-label">Pendientes:</span>
             <span id="batchModalPendingUnits" class="stat-value highlight-pending">0 un.</span>
+          </div>
+          <div class="batch-stat-divider"></div>
+          <div class="batch-stat-item">
+            <span class="stat-label">Cancelados:</span>
+            <span id="batchModalCancelledUnits" class="stat-value highlight-cancelled">0 un.</span>
           </div>
           <div class="batch-stat-divider"></div>
           <div class="batch-stat-item" title="Costo estimado a pagar al proveedor por los ítems en carrito (o total pendientes si no hay ítems en carrito)">

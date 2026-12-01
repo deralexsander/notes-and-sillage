@@ -332,7 +332,7 @@ function getSupplierBatchTitle(dateStr) {
 // Resuelve de manera exacta a qué lote de proveedor pertenece cada fila de venta
 function resolveSupplierBatch(row) {
   const slug = getStatusSlug(row.estado);
-  if (slug === "pendiente" || slug === "encarrito" || slug === "faltante") {
+  if (slug === "pendiente" || slug === "encarrito" || slug === "faltante" || slug === "cancelado") {
     return { isPending: true, batchKey: "PENDIENTE", title: "PENDIENTES" };
   }
 
@@ -1978,10 +1978,13 @@ function renderTable(rows) {
   if (pendingRows.length > 0) {
     const isPendingTueActive = isPendingTuesdayDiscountActive();
     const pendingDiscountPct = Number(currentBalancesConfig?.descuentoMartesPorcentaje) || 10;
-    const pendingUnits = pendingRows.reduce((sum, r) => sum + r.qty, 0);
-    const pendingBaseCost = pendingRows.reduce((sum, r) => sum + r.costo, 0);
-    const pendingCost = pendingRows.reduce((sum, r) => sum + getEffectivePendingFinancials(r).effectiveCosto, 0);
-    const pendingSale = pendingRows.reduce((sum, r) => sum + r.precioVenta, 0);
+    const supplierPendingRows = pendingRows.filter(r => getStatusSlug(r.estado) !== "cancelado");
+    const cancelledRows = pendingRows.filter(r => getStatusSlug(r.estado) === "cancelado");
+    const pendingUnits = supplierPendingRows.reduce((sum, r) => sum + r.qty, 0);
+    const cancelledUnits = cancelledRows.reduce((sum, r) => sum + r.qty, 0);
+    const pendingBaseCost = supplierPendingRows.reduce((sum, r) => sum + r.costo, 0);
+    const pendingCost = supplierPendingRows.reduce((sum, r) => sum + getEffectivePendingFinancials(r).effectiveCosto, 0);
+    const pendingSale = supplierPendingRows.reduce((sum, r) => sum + r.precioVenta, 0);
     const pendingSavings = Math.max(0, pendingBaseCost - pendingCost);
 
     const minShipping = getNumericConfigValue(currentBalancesConfig?.envioGratisMinimo, 120000);
@@ -2011,6 +2014,7 @@ function renderTable(rows) {
               <i data-lucide="clock"></i>
               <span>Por Pedir al Proveedor</span>
               <span class="batches-count-pill pill-pending">${pendingUnits} un.</span>
+              ${cancelledUnits > 0 ? `<span class="batches-count-pill pill-cancelled">${cancelledUnits} cancelados</span>` : ''}
             </div>
             <span class="batches-divider-line line-pending"></span>
           </div>
@@ -2028,6 +2032,7 @@ function renderTable(rows) {
                 <span class="badge-supplier-tag badge-units" style="background: rgba(245, 158, 11, 0.2); color: #b45309;">
                   ${pendingUnits} un.
                 </span>
+                ${cancelledUnits > 0 ? `<span class="badge-supplier-tag badge-cancelled-units">${cancelledUnits} cancelados</span>` : ''}
               </div>
               <div class="supplier-header-actions">
                 <label class="pending-tuesday-toggle-pill ${isPendingTueActive ? 'is-active' : ''}" title="Activar/desactivar descuento de Martes (-${pendingDiscountPct}% proveedor) en Pendientes sin modificar la base de datos">
@@ -3029,10 +3034,11 @@ function getPendingSummaryItems(forceTuesday = null) {
   const summaryMap = new Map();
 
   pendingRows.forEach(r => {
+    const isCancelled = getStatusSlug(r.estado) === "cancelado";
     const eff = getEffectivePendingFinancials(r, forceTuesday);
-    const isGiftOrCanje = isRowSupplierGiftOrCanje(r, eff.effectiveUnitCost);
+    const isGiftOrCanje = !isCancelled && isRowSupplierGiftOrCanje(r, eff.effectiveUnitCost);
     const isClientGift = Boolean(r.esRegaloCliente || Number(r.precioVenta) === 0);
-    const costBucket = isGiftOrCanje ? "CANJE" : `PAID_${eff.effectiveUnitCost}`;
+    const costBucket = isCancelled ? "CANCELLED" : (isGiftOrCanje ? "CANJE" : `PAID_${eff.effectiveUnitCost}`);
     const key = `${r.code}___${r.size}___${costBucket}`;
 
     if (!summaryMap.has(key)) {
@@ -3042,11 +3048,12 @@ function getPendingSummaryItems(forceTuesday = null) {
         size: r.size,
         fragrance: r.fragrance || "",
         totalQty: 0,
-        unitCost: eff.effectiveUnitCost,
-        baseUnitCost: eff.baseUnitCost,
+        unitCost: isCancelled ? 0 : eff.effectiveUnitCost,
+        baseUnitCost: isCancelled ? 0 : eff.baseUnitCost,
         costSource: eff.costSource,
-        hasCustomCost: eff.hasCustomCost,
+        hasCustomCost: !isCancelled && eff.hasCustomCost,
         isGiftOrCanje: isGiftOrCanje,
+        isCancelled: isCancelled,
         hasClientGift: false,
         totalCost: 0,
         rows: []
@@ -3054,19 +3061,21 @@ function getPendingSummaryItems(forceTuesday = null) {
     }
     const item = summaryMap.get(key);
     item.totalQty += eff.qty;
-    item.totalCost += eff.effectiveCosto;
+    if (!isCancelled) item.totalCost += eff.effectiveCosto;
     if (isClientGift) item.hasClientGift = true;
-    if (eff.hasCustomCost) item.hasCustomCost = true;
+    if (!isCancelled && eff.hasCustomCost) item.hasCustomCost = true;
     item.rows.push(r);
   });
 
   const items = Array.from(summaryMap.values()).map(item => {
-    const inCart = item.rows.length > 0 && item.rows.every(r => getStatusSlug(r.estado) === "encarrito");
+    const inCart = !item.isCancelled && item.rows.length > 0 && item.rows.every(r => getStatusSlug(r.estado) === "encarrito");
     const isFaltante = item.rows.length > 0 && item.rows.every(r => getStatusSlug(r.estado) === "faltante");
     return {
       ...item,
       inCart: inCart,
-      isFaltante: isFaltante
+      isFaltante: isFaltante,
+      cancelledQty: item.isCancelled ? item.totalQty : 0,
+      supplierQty: item.isCancelled ? 0 : item.totalQty
     };
   });
 
@@ -3161,16 +3170,20 @@ function renderSupplierBatchModal(syncTuesdayFromDate = false) {
   const totalUnitsEl = document.getElementById("batchModalTotalUnits");
   const cartUnitsEl = document.getElementById("batchModalCartUnits");
   const pendingUnitsEl = document.getElementById("batchModalPendingUnits");
+  const cancelledUnitsEl = document.getElementById("batchModalCancelledUnits");
   const listEl = document.getElementById("batchModalItemsList");
   const btnFinalizeText = document.getElementById("btnConfirmBatchText");
 
-  const totalUnits = summaryItems.reduce((acc, it) => acc + it.totalQty, 0);
-  const cartUnits = summaryItems.filter(it => it.inCart).reduce((acc, it) => acc + it.totalQty, 0);
+  const totalUnits = summaryItems.reduce((acc, it) => acc + it.supplierQty, 0);
+  const cartUnits = summaryItems.filter(it => it.inCart).reduce((acc, it) => acc + it.supplierQty, 0);
   const pendingUnits = totalUnits - cartUnits;
+  const cancelledUnits = summaryItems.reduce((acc, it) => acc + it.cancelledQty, 0);
 
   if (totalUnitsEl) totalUnitsEl.textContent = `${totalUnits} un.`;
   if (cartUnitsEl) cartUnitsEl.textContent = `${cartUnits} un.`;
   if (pendingUnitsEl) pendingUnitsEl.textContent = `${pendingUnits} un.`;
+  if (cancelledUnitsEl) cancelledUnitsEl.textContent = `${cancelledUnits} un.`;
+  if (btnConfirmBatch) btnConfirmBatch.disabled = totalUnits === 0;
 
   if (btnFinalizeText) {
     if (cartUnits > 0) {
@@ -3192,7 +3205,7 @@ function renderSupplierBatchModal(syncTuesdayFromDate = false) {
         const hasFaltante = item.rows.some(r => getStatusSlug(r.estado) === "faltante");
         const rowClasses = [
           "batch-item-row",
-          item.inCart ? "in-cart" : (item.isFaltante ? "is-faltante" : "is-pending"),
+          item.isCancelled ? "is-cancelled" : (item.inCart ? "in-cart" : (item.isFaltante ? "is-faltante" : "is-pending")),
           item.isGiftOrCanje ? "is-gift-item" : ""
         ].filter(Boolean).join(" ");
 
@@ -3202,7 +3215,9 @@ function renderSupplierBatchModal(syncTuesdayFromDate = false) {
         ].filter(Boolean).join(" ");
 
         let subLabel = "";
-        if (item.isGiftOrCanje) {
+        if (item.isCancelled) {
+          subLabel = "No se pide al proveedor";
+        } else if (item.isGiftOrCanje) {
           subLabel = "Sin costo ($0)";
         } else if (item.totalQty > 1) {
           subLabel = `Sub: ${formatCLP(item.totalCost)}`;
@@ -3220,6 +3235,7 @@ function renderSupplierBatchModal(syncTuesdayFromDate = false) {
           <div class="batch-col-name">
             <div style="display: flex; align-items: center; gap: 5px; flex-wrap: wrap;">
               <strong class="item-name" style="font-size: 0.84rem; color: var(--text-title);" title="${escapeAttr(item.fragrance)}">${escapeAttr(item.fragrance)}</strong>
+              ${item.isCancelled ? `<span class="badge-cancelled-item">Cancelado</span>` : ''}
               ${item.isGiftOrCanje ? `<span class="badge-canje-modal" title="Canje de puntos o regalo del proveedor ($0) — no pedir como producto pagado">🎁 CANJE / REGALO ($0)</span>` : ''}
               ${item.hasClientGift ? `<span class="badge-regalo-cliente-modal" title="Regalo para el cliente ($0 venta)">✨ Regalo cliente</span>` : ''}
               ${hasFaltante ? `<span class="badge-faltante-item" style="font-size: 0.68rem; color: #dc2626; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.25); padding: 1px 6px; border-radius: 4px; font-weight: 700;">Faltante</span>` : ''}
@@ -3232,13 +3248,18 @@ function renderSupplierBatchModal(syncTuesdayFromDate = false) {
             <strong class="qty-badge">${item.totalQty} un.</strong>
           </div>
           <div class="batch-col-cost">
-            <div class="batch-cost-input-wrap">
-              <input type="number" min="0" step="100" class="${inputClasses}" data-action="batch-item-cost-input" data-key="${escapeAttr(item.key)}" data-qty="${item.totalQty}" value="${item.unitCost}" title="Costo unitario proveedor (puedes editar si tiene un descuento mayor o poner 0 si es canje/regalo)">
-              ${item.hasCustomCost ? `<button type="button" class="btn-reset-item-cost" data-action="batch-reset-item-cost" data-key="${escapeAttr(item.key)}" title="Restablecer costo automático">↺</button>` : ''}
-            </div>
-            ${subLabel ? `<span class="batch-cost-sub">${subLabel}</span>` : ''}
+            ${item.isCancelled ? `
+              <span class="badge-cancelled-item">Cancelado — $0</span>
+            ` : `
+              <div class="batch-cost-input-wrap">
+                <input type="number" min="0" step="100" class="${inputClasses}" data-action="batch-item-cost-input" data-key="${escapeAttr(item.key)}" data-qty="${item.totalQty}" value="${item.unitCost}" title="Costo unitario proveedor (puedes editar si tiene un descuento mayor o poner 0 si es canje/regalo)">
+                ${item.hasCustomCost ? `<button type="button" class="btn-reset-item-cost" data-action="batch-reset-item-cost" data-key="${escapeAttr(item.key)}" title="Restablecer costo automático">↺</button>` : ''}
+              </div>
+              ${subLabel ? `<span class="batch-cost-sub">${subLabel}</span>` : ''}
+            `}
           </div>
           <div class="batch-col-action">
+            ${!item.isCancelled ? `
             <button type="button" class="btn-cart-icon-toggle ${item.inCart ? 'state-cart' : 'state-pending'}" data-action="toggle-item-cart" data-key="${escapeAttr(item.key)}" title="${item.inCart ? 'En Carrito (clic para volver a Pendiente)' : 'Pasar a Carrito'}" aria-label="${item.inCart ? 'Quitar del carrito' : 'Pasar a Carrito'}">
               <i data-lucide="shopping-cart" style="width: 15px; height: 15px;"></i>
             </button>
@@ -3252,6 +3273,7 @@ function renderSupplierBatchModal(syncTuesdayFromDate = false) {
                 <span>Cliente</span>
               </button>
             ` : ''}
+            ` : `<span class="badge-cancelled-item">Solo cantidad cancelada</span>`}
           </div>
         </div>
       `;
@@ -3496,6 +3518,7 @@ document.addEventListener("click", async event => {
   const rowUpdates = [];
 
   summaryItems.forEach(it => {
+    if (it.isCancelled) return;
     it.rows.forEach(r => {
       if (getStatusSlug(r.estado) !== "encarrito") {
         r.estado = "en carrito";
@@ -3530,6 +3553,7 @@ document.addEventListener("click", async event => {
   const rowUpdates = [];
 
   summaryItems.forEach(it => {
+    if (it.isCancelled) return;
     it.rows.forEach(r => {
       if (getStatusSlug(r.estado) === "encarrito") {
         r.estado = "Pendiente";
@@ -3560,10 +3584,13 @@ document.addEventListener("click", async event => {
 const btnConfirmBatch = document.getElementById("btnConfirmSupplierBatch");
 if (btnConfirmBatch) {
   btnConfirmBatch.addEventListener("click", async () => {
-    const pendingRows = allSaleRows.filter(r => resolveSupplierBatch(r).isPending);
+    const pendingRows = allSaleRows.filter(r =>
+      resolveSupplierBatch(r).isPending && getStatusSlug(r.estado) !== "cancelado"
+    );
     if (pendingRows.length === 0) {
       const m = document.getElementById("modalSupplierBatch");
       if (m) m.hidden = true;
+      showToast("No hay unidades activas para pedir al proveedor; los cancelados no se incluyen en el pedido");
       return;
     }
 
@@ -3572,7 +3599,8 @@ if (btnConfirmBatch) {
 
     // Si no hay ninguna marcada en carrito, consultar si desea pasar todos los pendientes
     if (rowsToFinalize.length === 0) {
-      const confirmAll = confirm(`No has marcado perfumes en carrito. ¿Deseas finalizar y pasar TODOS los ${pendingRows.length} perfumes pendientes al nuevo Pedido Proveedor?`);
+      const pendingUnits = pendingRows.reduce((sum, r) => sum + (Number(r.qty) || 1), 0);
+      const confirmAll = confirm(`No has marcado perfumes en carrito. ¿Deseas finalizar y pasar todas las ${pendingUnits} unidades activas al nuevo Pedido Proveedor?`);
       if (!confirmAll) return;
       rowsToFinalize = pendingRows;
     }

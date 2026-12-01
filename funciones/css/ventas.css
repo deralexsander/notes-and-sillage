@@ -3100,6 +3100,7 @@ i[data-lucide] {
 
 .batch-summary-stats-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-around;
   background: var(--bg-hover);
@@ -3142,6 +3143,37 @@ i[data-lucide] {
 
 .batch-stat-item .stat-value.highlight-pending {
   color: #d97706;
+}
+
+.batch-stat-item .stat-value.highlight-cancelled {
+  color: #dc2626;
+}
+
+.batch-item-row.is-cancelled,
+[data-theme="dark"] .batch-item-row.is-cancelled {
+  background-color: rgba(239, 68, 68, 0.07);
+}
+
+.badge-cancelled-item,
+.badge-cancelled-units,
+.batches-count-pill.pill-cancelled {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border-radius: 4px;
+  padding: 2px 6px;
+  color: #b91c1c;
+  background: rgba(239, 68, 68, 0.12);
+  font-size: 0.68rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+[data-theme="dark"] .badge-cancelled-item,
+[data-theme="dark"] .badge-cancelled-units,
+[data-theme="dark"] .batches-count-pill.pill-cancelled {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.2);
 }
 
 .batch-stat-divider {
