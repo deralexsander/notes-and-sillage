@@ -182,9 +182,11 @@ function buildOrdersFromSales(salesList) {
       const unitCost = Number(item.unitCost) || 0;
       const isGift = Boolean(
         item.isGift ||
+        item.esCostoCero ||
         unitCost === 0 ||
         (item.name && item.name.toLowerCase().includes("[regalo]")) ||
-        (item.name && item.name.toLowerCase().includes("[puntos]"))
+        (item.name && item.name.toLowerCase().includes("[puntos]")) ||
+        (item.name && item.name.toLowerCase().includes("[canje]"))
       );
 
       // Normalizar formato de tamaño (ej. "50 ML")
@@ -202,6 +204,9 @@ function buildOrdersFromSales(salesList) {
         size: sizeStr,
         qty: qty,
         unitCost: isGift ? 0 : unitCost,
+        unitCostOriginal: typeof item.unitCostOriginal === "number" ? item.unitCostOriginal : undefined,
+        descuentoMartesAplicado: Boolean(item.descuentoMartesAplicado),
+        costoEspecialProveedor: Boolean(item.costoEspecialProveedor),
         subtotal: isGift ? 0 : (unitCost * qty),
         isGift: isGift,
         estado: item.estado || sale.estado || "Pedido",
@@ -285,26 +290,45 @@ function buildOrdersFromSales(salesList) {
 
     const totalItems = items.reduce((sum, it) => sum + it.qty, 0);
     const giftItems = items.filter(it => it.isGift).reduce((sum, it) => sum + it.qty, 0);
-    const totalCostBase = items.reduce((sum, it) => sum + it.subtotal, 0);
+    const hasPerItemCostData = bRows.some(r => r.unitCostOriginal !== undefined || r.descuentoMartesAplicado || r.costoEspecialProveedor);
+    const actualItemsCost = items.reduce((sum, it) => sum + it.subtotal, 0);
 
-    // Calcular descuento de martes (editable mediante checkbox de usuario)
-    const isTuesday = tuesdayBatches.has(dateStr);
-    const discountAmt = isTuesday ? Math.round(totalCostBase * (discountPct / 100)) : 0;
-    const costAfterDiscount = totalCostBase - discountAmt;
+    let totalCostBase = actualItemsCost;
+    let isTuesday = false;
+    let discountAmt = 0;
+    let costAfterDiscount = actualItemsCost;
+
+    if (hasPerItemCostData) {
+      totalCostBase = bRows.reduce((sum, r) => {
+        if (r.isGift) return sum;
+        const orig = (r.unitCostOriginal !== undefined) ? r.unitCostOriginal : r.unitCost;
+        return sum + (orig * r.qty);
+      }, 0);
+      discountAmt = Math.max(0, totalCostBase - actualItemsCost);
+      costAfterDiscount = actualItemsCost;
+      isTuesday = bRows.some(r => r.descuentoMartesAplicado) || discountAmt > 0;
+    } else {
+      // Calcular descuento de martes (editable mediante checkbox de usuario en lotes antiguos)
+      isTuesday = tuesdayBatches.has(dateStr);
+      discountAmt = isTuesday ? Math.round(totalCostBase * (discountPct / 100)) : 0;
+      costAfterDiscount = totalCostBase - discountAmt;
+    }
 
     // Calcular flete
     const hasFreeShipping = costAfterDiscount >= minShipping;
-    const shippingFee = (totalCostBase > 0 && !hasFreeShipping) ? shippingFeeAmt : 0;
+    const shippingFee = (costAfterDiscount > 0 && !hasFreeShipping) ? shippingFeeAmt : 0;
     const totalPaid = costAfterDiscount + shippingFee;
 
     // Notas explicativas
     const notesArr = [];
-    if (isTuesday) {
-      notesArr.push(`Descuento Martes -${discountPct}% (-$${discountAmt.toLocaleString("es-CL")})`);
+    if (discountAmt > 0) {
+      notesArr.push(hasPerItemCostData
+        ? `Descuento proveedor aplicado (-$${discountAmt.toLocaleString("es-CL")})`
+        : `Descuento Martes -${discountPct}% (-$${discountAmt.toLocaleString("es-CL")})`);
     }
     if (shippingFee > 0) {
       notesArr.push(`Flete: +$${shippingFee.toLocaleString("es-CL")} (compra menor a $${minShipping.toLocaleString("es-CL")})`);
-    } else if (totalCostBase > 0) {
+    } else if (costAfterDiscount > 0) {
       notesArr.push("Envío gratis alcanzado ✓");
     }
     notesArr.push("Pedido generado y sincronizado automáticamente desde Planilla de Ventas");
@@ -327,6 +351,7 @@ function buildOrdersFromSales(salesList) {
       discountAmt: discountAmt,
       discountPct: discountPct,
       isTuesdayDiscountActive: isTuesday,
+      isPerItemCosted: hasPerItemCostData,
       shippingFee: shippingFee,
       hasFreeShipping: hasFreeShipping,
       status: "Pedido / Facturado",
@@ -591,15 +616,21 @@ function renderOrdersView() {
             <div class="order-breakdown-item">
               <span class="breakdown-label">Descuento</span>
               <div class="breakdown-tuesday-wrap">
-                ${order.isLiveOrder ? `
+                ${(order.isLiveOrder && !order.isPerItemCosted) ? `
                   <label class="check-tuesday-label ${isTue ? 'is-active' : ''}" style="cursor: pointer;" title="Activar/desactivar descuento del 10% de proveedor">
                     <input type="checkbox" class="check-tuesday-toggle" data-batch-key="${batchKey}" ${isTue ? 'checked' : ''}>
                     <i data-lucide="${isTue ? 'check' : 'tag'}" style="width: 12px; height: 12px;"></i>
                     <span>10%</span>
                   </label>
                 ` : ''}
-                <span class="breakdown-val breakdown-discount ${isTue ? 'has-discount' : ''}">
-                  ${isTue ? `-${formatCLP(discountAmt)}` : '$0'}
+                ${(order.isLiveOrder && order.isPerItemCosted && discountAmt > 0) ? `
+                  <span class="check-tuesday-label is-active" title="Descuento aplicado por producto desde Planilla de Ventas">
+                    <i data-lucide="check" style="width: 12px; height: 12px;"></i>
+                    <span>Desc.</span>
+                  </span>
+                ` : ''}
+                <span class="breakdown-val breakdown-discount ${discountAmt > 0 ? 'has-discount' : ''}">
+                  ${discountAmt > 0 ? `-${formatCLP(discountAmt)}` : '$0'}
                 </span>
               </div>
             </div>

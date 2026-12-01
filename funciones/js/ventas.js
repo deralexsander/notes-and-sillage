@@ -100,6 +100,150 @@ function persistTuesdayBatches() {
 
 const tuesdayBatches = getSavedTuesdayBatches();
 
+// Control de descuento de Martes y overrides temporales en PENDIENTES (sin modificar catálogo ni ventas pasadas/futuras)
+function getLocalTodayStr() {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function isTodayTuesday() {
+  return new Date().getDay() === 2;
+}
+
+function isPendingTuesdayDiscountActive() {
+  const today = getLocalTodayStr();
+  try {
+    const raw = localStorage.getItem("notes_pending_tuesday_mode");
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.date === today && typeof parsed.active === "boolean") {
+        return parsed.active;
+      }
+    }
+  } catch (e) {}
+  return isTodayTuesday();
+}
+
+function setPendingTuesdayDiscountActive(active) {
+  try {
+    localStorage.setItem("notes_pending_tuesday_mode", JSON.stringify({
+      date: getLocalTodayStr(),
+      active: Boolean(active)
+    }));
+  } catch (e) {}
+}
+
+function makePendingCostKey(saleId, code, size) {
+  return `${saleId || ""}___${code || ""}___${size || ""}`;
+}
+
+function loadPendingCustomCostsMap() {
+  const today = getLocalTodayStr();
+  try {
+    const raw = localStorage.getItem("notes_pending_custom_costs");
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return {};
+    const cleaned = {};
+    Object.entries(parsed).forEach(([k, v]) => {
+      if (v && v.date === today && typeof v.unitCost === "number") {
+        cleaned[k] = v;
+      }
+    });
+    return cleaned;
+  } catch (e) {
+    return {};
+  }
+}
+
+function savePendingCustomCostsMap(mapObj) {
+  try {
+    localStorage.setItem("notes_pending_custom_costs", JSON.stringify(mapObj));
+  } catch (e) {}
+}
+
+function getPendingCustomCost(saleId, code, size) {
+  const mapObj = loadPendingCustomCostsMap();
+  const exact = mapObj[makePendingCostKey(saleId, code, size)];
+  if (exact && typeof exact.unitCost === "number") return exact.unitCost;
+  const legacy = mapObj[makePendingCostKey(saleId, code, "")];
+  return (legacy && typeof legacy.unitCost === "number") ? legacy.unitCost : null;
+}
+
+function setPendingCustomCost(saleId, code, size, unitCost) {
+  const mapObj = loadPendingCustomCostsMap();
+  mapObj[makePendingCostKey(saleId, code, size)] = {
+    unitCost: Math.max(0, Math.round(Number(unitCost) || 0)),
+    date: getLocalTodayStr()
+  };
+  savePendingCustomCostsMap(mapObj);
+}
+
+function clearPendingCustomCost(saleId, code, size) {
+  const mapObj = loadPendingCustomCostsMap();
+  delete mapObj[makePendingCostKey(saleId, code, size)];
+  delete mapObj[makePendingCostKey(saleId, code, "")];
+  savePendingCustomCostsMap(mapObj);
+}
+
+function isRowSupplierGiftOrCanje(row, effectiveUnitCost = null) {
+  const nameLower = String(row.fragrance || row.name || "").toLowerCase();
+  if (effectiveUnitCost !== null) {
+    return effectiveUnitCost === 0;
+  }
+  return Boolean(
+    row.esCostoCero ||
+    Number(row.costo) === 0 ||
+    nameLower.includes("[regalo]") ||
+    nameLower.includes("[puntos]") ||
+    nameLower.includes("[canje]")
+  );
+}
+
+function getEffectivePendingFinancials(row, forceTuesday = null) {
+  const qty = Math.max(1, Number(row.qty) || 1);
+  const baseUnitCost = Math.round((Number(row.costo) || 0) / qty);
+  const saleTotal = Number(row.precioVenta) || 0;
+  const discountPct = Number(currentBalancesConfig?.descuentoMartesPorcentaje) || 10;
+  const tuesdayActive = (forceTuesday !== null) ? Boolean(forceTuesday) : isPendingTuesdayDiscountActive();
+
+  const customUnitCost = getPendingCustomCost(row.saleId, row.code, row.size);
+  const hasCustomCost = customUnitCost !== null;
+
+  let effectiveUnitCost = baseUnitCost;
+  let costSource = "normal";
+
+  if (hasCustomCost) {
+    effectiveUnitCost = customUnitCost;
+    costSource = effectiveUnitCost === 0 ? "gift" : "custom";
+  } else if (baseUnitCost === 0 || isRowSupplierGiftOrCanje(row)) {
+    effectiveUnitCost = 0;
+    costSource = "gift";
+  } else if (tuesdayActive) {
+    effectiveUnitCost = Math.round(baseUnitCost * (1 - discountPct / 100));
+    costSource = "tuesday";
+  }
+
+  const effectiveCosto = effectiveUnitCost * qty;
+  const effectiveGanancia = Math.max(0, saleTotal - effectiveCosto);
+
+  return {
+    qty,
+    baseUnitCost,
+    baseCosto: baseUnitCost * qty,
+    effectiveUnitCost,
+    effectiveCosto,
+    effectiveGanancia,
+    costSource,
+    hasCustomCost,
+    tuesdayActive,
+    discountPct
+  };
+}
+
 // Definición exacta de los 6 Pedidos Proveedor Históricos de PEDIDOS.TXT
 const HISTORICAL_SUPPLIER_BATCHES = [
   {
@@ -863,7 +1007,12 @@ async function loadSales() {
           saldoPendiente: typeof item.saldoPendiente === "number" ? item.saldoPendiente : Math.max(0, subtotalVenta - (typeof item.montoPagado === "number" ? item.montoPagado : ((typeof item.pagado === "boolean" ? item.pagado : pagadoGeneral) ? subtotalVenta : 0))),
           confirmado: typeof item.confirmado === "boolean" ? item.confirmado : confirmadoGeneral,
           fechaPedidoProveedor: item.fechaPedidoProveedor || sale.fechaPedidoProveedor || null,
-          idPedidoProveedor: item.idPedidoProveedor || sale.idPedidoProveedor || null
+          idPedidoProveedor: item.idPedidoProveedor || sale.idPedidoProveedor || null,
+          esCostoCero: Boolean(item.esCostoCero || unitCost === 0),
+          esRegaloCliente: Boolean(item.esRegaloCliente || unitPrice === 0),
+          unitCostOriginal: typeof item.unitCostOriginal === "number" ? item.unitCostOriginal : undefined,
+          descuentoMartesAplicado: Boolean(item.descuentoMartesAplicado),
+          costoEspecialProveedor: Boolean(item.costoEspecialProveedor)
         });
         if (item.avisoRecepcionEnviado === true) {
           setItemReceivedNoticeSent({ saleId: sale.id, code: item.code }, true);
@@ -1211,47 +1360,12 @@ function fuseRowsByCustomer(rowsList, batchKey = "") {
   });
 
   const result = [];
+  const isPendingGroup = batchKey === "PENDIENTE";
 
-  order.forEach(fusionKey => {
-    const items = groupsMap.get(fusionKey);
-    if (items.length === 1) {
-      const r = items[0];
-      const isSolo = fusionKey.startsWith("solo_");
-      const fKey = isSolo ? `${r.saleId}__${r.code}` : fusionKey;
-      const fusedObj = {
-        ...r,
-        isFused: false,
-        fusionKey: fKey,
-        items: [r],
-        products: [{
-          code: r.code,
-          fragrance: r.fragrance,
-          size: r.size,
-          qty: r.qty,
-          precioVenta: r.precioVenta,
-          costo: r.costo,
-          ganancia: r.ganancia,
-          estado: r.estado,
-          avisoRecepcionEnviado: r.avisoRecepcionEnviado,
-          pagado: r.pagado,
-          montoPagado: r.montoPagado,
-          saldoPendiente: r.saldoPendiente
-        }]
-      };
-      result.push(fusedObj);
-      activeFusedRowsMap.set(fKey, fusedObj);
-      activeFusedRowsMap.set(`${r.saleId}__${r.code}`, fusedObj);
-    } else {
-      const primary = items[0];
-      const totalQty = items.reduce((sum, it) => sum + (Number(it.qty) || 1), 0);
-      const totalVenta = items.reduce((sum, it) => sum + (Number(it.precioVenta) || 0), 0);
-      const totalCosto = items.reduce((sum, it) => sum + (Number(it.costo) || 0), 0);
-      const totalGanancia = items.reduce((sum, it) => sum + (Number(it.ganancia) || 0), 0);
-      const totalMontoPagado = items.reduce((sum, it) => sum + (Number(it.montoPagado) || 0), 0);
-      const totalSaldoPendiente = Math.max(0, totalVenta - totalMontoPagado);
-      const isAllPaid = (totalMontoPagado >= totalVenta && totalVenta > 0) || items.every(it => it.pagado);
-
-      const products = items.map(it => ({
+  const mapItemForBatch = (it) => {
+    if (!isPendingGroup) {
+      return {
+        saleId: it.saleId,
         code: it.code,
         fragrance: it.fragrance,
         size: it.size,
@@ -1263,15 +1377,75 @@ function fuseRowsByCustomer(rowsList, batchKey = "") {
         avisoRecepcionEnviado: it.avisoRecepcionEnviado,
         pagado: it.pagado,
         montoPagado: it.montoPagado,
-        saldoPendiente: it.saldoPendiente
-      }));
+        saldoPendiente: it.saldoPendiente,
+        descuentoMartesAplicado: it.descuentoMartesAplicado,
+        costoEspecialProveedor: it.costoEspecialProveedor
+      };
+    }
+    const eff = getEffectivePendingFinancials(it);
+    return {
+      saleId: it.saleId,
+      code: it.code,
+      fragrance: it.fragrance,
+      size: it.size,
+      qty: it.qty,
+      precioVenta: it.precioVenta,
+      costo: eff.effectiveCosto,
+      costoBase: eff.baseCosto,
+      baseUnitCost: eff.baseUnitCost,
+      unitCostEffective: eff.effectiveUnitCost,
+      costSource: eff.costSource,
+      discountPct: eff.discountPct,
+      ganancia: eff.effectiveGanancia,
+      estado: it.estado,
+      avisoRecepcionEnviado: it.avisoRecepcionEnviado,
+      pagado: it.pagado,
+      montoPagado: it.montoPagado,
+      saldoPendiente: it.saldoPendiente
+    };
+  };
+
+  order.forEach(fusionKey => {
+    const items = groupsMap.get(fusionKey);
+    const mappedProducts = items.map(mapItemForBatch);
+
+    if (items.length === 1) {
+      const r = items[0];
+      const mp = mappedProducts[0];
+      const isSolo = fusionKey.startsWith("solo_");
+      const fKey = isSolo ? `${r.saleId}__${r.code}` : fusionKey;
+      const fusedObj = {
+        ...r,
+        costo: mp.costo,
+        ganancia: mp.ganancia,
+        costSource: mp.costSource,
+        baseUnitCost: mp.baseUnitCost,
+        unitCostEffective: mp.unitCostEffective,
+        discountPct: mp.discountPct,
+        isFused: false,
+        fusionKey: fKey,
+        items: [r],
+        products: mappedProducts
+      };
+      result.push(fusedObj);
+      activeFusedRowsMap.set(fKey, fusedObj);
+      activeFusedRowsMap.set(`${r.saleId}__${r.code}`, fusedObj);
+    } else {
+      const primary = items[0];
+      const totalQty = mappedProducts.reduce((sum, it) => sum + (Number(it.qty) || 1), 0);
+      const totalVenta = mappedProducts.reduce((sum, it) => sum + (Number(it.precioVenta) || 0), 0);
+      const totalCosto = mappedProducts.reduce((sum, it) => sum + (Number(it.costo) || 0), 0);
+      const totalGanancia = mappedProducts.reduce((sum, it) => sum + (Number(it.ganancia) || 0), 0);
+      const totalMontoPagado = items.reduce((sum, it) => sum + (Number(it.montoPagado) || 0), 0);
+      const totalSaldoPendiente = Math.max(0, totalVenta - totalMontoPagado);
+      const isAllPaid = (totalMontoPagado >= totalVenta && totalVenta > 0) || items.every(it => it.pagado);
 
       const fusedObj = {
         ...primary,
         isFused: true,
         fusionKey: fusionKey,
         items: items,
-        products: products,
+        products: mappedProducts,
         qty: totalQty,
         precioVenta: totalVenta,
         costo: totalCosto,
@@ -1294,18 +1468,54 @@ function fuseRowsByCustomer(rowsList, batchKey = "") {
   return result;
 }
 
+function renderPendingProductCostHtml(p, fallbackSaleId) {
+  const sId = p.saleId || fallbackSaleId || "";
+  const qty = Math.max(1, Number(p.qty) || 1);
+  const unitCost = typeof p.unitCostEffective === "number"
+    ? p.unitCostEffective
+    : Math.round((Number(p.costo) || 0) / qty);
+  const baseTotal = (p.baseUnitCost || 0) * qty;
+
+  let valueHtml = p.costo === 0
+    ? '<span class="badge-zero-cost" title="Sin costo para nosotros (Canje de puntos o regalo del proveedor)">$0 (Canje)</span>'
+    : `<span>${formatCLP(p.costo)}</span>`;
+
+  let badgeHtml = "";
+  if (p.costSource === "tuesday") {
+    badgeHtml = `<span class="badge-tuesday-discount" title="Costo normal: ${formatCLP(baseTotal)} (-${p.discountPct || 10}% Martes)">-${p.discountPct || 10}%</span>`;
+  } else if (p.costSource === "custom") {
+    badgeHtml = `<span class="badge-custom-cost" title="Costo normal: ${formatCLP(baseTotal)} (Editado para este pedido)">Editado</span>`;
+  }
+
+  return `
+    <div class="pending-cost-cell-wrap" data-sale-id="${escapeAttr(sId)}" data-code="${escapeAttr(p.code)}" data-size="${escapeAttr(p.size)}">
+      <button type="button" class="pending-cost-edit-btn" data-action="edit-pending-cost" data-sale-id="${escapeAttr(sId)}" data-code="${escapeAttr(p.code)}" data-size="${escapeAttr(p.size)}" data-current-unit-cost="${unitCost}" title="Clic para modificar costo unitario en Pendientes">
+        ${valueHtml}
+        ${badgeHtml}
+        <i data-lucide="pencil" style="width: 11px; height: 11px; opacity: 0.5;"></i>
+      </button>
+      ${p.costSource === "custom" ? `<button type="button" class="btn-inline-cost-action" data-action="reset-pending-cost" data-sale-id="${escapeAttr(sId)}" data-code="${escapeAttr(p.code)}" data-size="${escapeAttr(p.size)}" title="Restablecer costo automático">↺</button>` : ''}
+    </div>
+  `;
+}
+
 // Helper para renderizar una fila individual
 function renderTableRow(row, rowNum, isPending) {
   const statusSlug = getStatusSlug(row.estado);
   const hasAbono = !row.pagado && (row.montoPagado > 0) && (row.montoPagado < row.precioVenta);
   const products = row.products && row.products.length > 0 ? row.products : [{
+    saleId: row.saleId,
     code: row.code,
     fragrance: row.fragrance,
     size: row.size,
     qty: row.qty,
     precioVenta: row.precioVenta,
     costo: row.costo,
-    ganancia: row.ganancia
+    ganancia: row.ganancia,
+    costSource: row.costSource,
+    baseUnitCost: row.baseUnitCost,
+    unitCostEffective: row.unitCostEffective,
+    discountPct: row.discountPct
   }];
 
   const isMulti = products.length > 1;
@@ -1347,6 +1557,16 @@ function renderTableRow(row, rowNum, isPending) {
        </div>`
     : `<span class="size-tag">${escapeAttr(row.size)}</span>`;
 
+  const desktopCostHtml = isPending
+    ? (isMulti
+        ? `<div style="display: flex; flex-direction: column; gap: 3px; align-items: flex-end;">
+             ${products.map(p => renderPendingProductCostHtml(p, row.saleId)).join("")}
+           </div>`
+        : renderPendingProductCostHtml(products[0], row.saleId))
+    : (row.costo === 0
+        ? '<span class="badge-zero-cost" title="Sin costo para nosotros (Canje de puntos o regalo del proveedor)">$0 (Canje)</span>'
+        : `${formatCLP(row.costo)}${row.descuentoMartesAplicado ? ' <span class="badge-tuesday-discount" title="Descuento Martes aplicado">-10%</span>' : (row.costoEspecialProveedor ? ' <span class="badge-custom-cost" title="Costo especial proveedor">Desc.</span>' : '')}`);
+
   const fusionAttr = row.fusionKey ? `data-fusion-key="${escapeAttr(row.fusionKey)}"` : '';
 
   return `
@@ -1378,7 +1598,7 @@ function renderTableRow(row, rowNum, isPending) {
         ${row.precioVenta === 0 ? '<span class="badge-client-gift">$0 (Regalo)</span>' : formatCLP(row.precioVenta)}
       </td>
       <td class="cost-cell">
-        ${row.costo === 0 ? '<span class="badge-zero-cost" title="Sin costo para nosotros (Canje de puntos o regalo del proveedor)">$0 (Canje)</span>' : formatCLP(row.costo)}
+        ${desktopCostHtml}
       </td>
       <td class="profit-cell ${row.ganancia === 0 ? 'profit-zero' : ''}">${row.ganancia > 0 ? '+' : ''}${formatCLP(row.ganancia)}</td>
       <td class="td-status">
@@ -1503,10 +1723,14 @@ function renderTable(rows) {
 
   // 1. Sección PENDIENTES POR PEDIR AL PROVEEDOR
   if (pendingRows.length > 0) {
+    const isPendingTueActive = isPendingTuesdayDiscountActive();
+    const pendingDiscountPct = Number(currentBalancesConfig?.descuentoMartesPorcentaje) || 10;
     const pendingUnits = pendingRows.reduce((sum, r) => sum + r.qty, 0);
-    const pendingCost = pendingRows.reduce((sum, r) => sum + r.costo, 0);
+    const pendingBaseCost = pendingRows.reduce((sum, r) => sum + r.costo, 0);
+    const pendingCost = pendingRows.reduce((sum, r) => sum + getEffectivePendingFinancials(r).effectiveCosto, 0);
     const pendingSale = pendingRows.reduce((sum, r) => sum + r.precioVenta, 0);
     const pendingProfit = pendingSale - pendingCost;
+    const pendingSavings = Math.max(0, pendingBaseCost - pendingCost);
 
     const minShipping = Number(currentBalancesConfig?.envioGratisMinimo) || 120000;
     const shippingFeeAmt = Number(currentBalancesConfig?.costoEnvioFijo) || 6000;
@@ -1549,6 +1773,11 @@ function renderTable(rows) {
                 </span>
               </div>
               <div class="supplier-header-actions">
+                <label class="pending-tuesday-toggle-pill ${isPendingTueActive ? 'is-active' : ''}" title="Activar/desactivar descuento de Martes (-${pendingDiscountPct}% proveedor) en Pendientes sin modificar la base de datos">
+                  <input type="checkbox" id="togglePendingTuesdayDiscount" ${isPendingTueActive ? 'checked' : ''}>
+                  <i data-lucide="tag" style="width: 12px; height: 12px;"></i>
+                  <span>Martes -${pendingDiscountPct}%</span>
+                </label>
                 ${shippingTag}
                 <button type="button" class="btn-create-supplier-batch" id="btnOpenBatchModal" title="Abrir resumen y preparar pedido al proveedor">
                   <i data-lucide="package-plus"></i>
@@ -1567,9 +1796,10 @@ function renderTable(rows) {
                 <span class="stat-label">Venta</span>
                 <span class="stat-value">${formatCLP(pendingSale)}</span>
               </div>
-              <div class="batch-mobile-stat" title="Costo estimado a pagar al proveedor">
+              <div class="batch-mobile-stat" title="Costo estimado a pagar al proveedor${pendingSavings > 0 ? ` (Normal: ${formatCLP(pendingBaseCost)}, Ahorro: -${formatCLP(pendingSavings)})` : ''}">
                 <span class="stat-label">Costo Est.</span>
                 <span class="stat-value val-cost">${formatCLP(pendingCost)}</span>
+                ${pendingSavings > 0 ? `<span style="font-size: 0.66rem; color: #9333ea; font-weight: 700;">-${formatCLP(pendingSavings)} desc.</span>` : ''}
               </div>
               <div class="batch-mobile-stat stat-highlight" title="Ganancia Real (Venta - Costo)">
                 <span class="stat-label">Ganancia</span>
@@ -1622,10 +1852,15 @@ function renderTable(rows) {
     const isCollapsed = collapsedSupplierBatches.has(batchKey);
 
     // Cálculos de Descuento Martes (10%) y Costo de Envío ($6.000 si < meta $120.000)
+    const hasPerItemCostData = bRows.some(r => r.unitCostOriginal !== undefined || r.descuentoMartesAplicado || r.costoEspecialProveedor);
     const isTuesdayDiscountActive = tuesdayBatches.has(batchKey);
     const discountPct = Number(currentBalancesConfig?.descuentoMartesPorcentaje) || 10;
-    const discountAmt = isTuesdayDiscountActive ? Math.round(bCost * (discountPct / 100)) : 0;
+    const discountAmt = (!hasPerItemCostData && isTuesdayDiscountActive) ? Math.round(bCost * (discountPct / 100)) : 0;
     const costAfterDiscount = bCost - discountAmt;
+    const bOriginalCost = hasPerItemCostData
+      ? bRows.reduce((s, r) => s + (r.unitCostOriginal !== undefined ? r.unitCostOriginal * r.qty : r.costo), 0)
+      : bCost;
+    const bSavedAmt = hasPerItemCostData ? Math.max(0, bOriginalCost - bCost) : discountAmt;
 
     const minShipping = Number(currentBalancesConfig?.envioGratisMinimo) || 120000;
     const shippingFeeAmt = Number(currentBalancesConfig?.costoEnvioFijo) || 6000;
@@ -1668,7 +1903,7 @@ function renderTable(rows) {
                 <span class="stat-label">Venta</span>
                 <span class="stat-value">${formatCLP(bSale)}</span>
               </div>
-              <div class="batch-mobile-stat" title="Total a pagar al proveedor (${isTuesdayDiscountActive ? `Desc Martes: -${formatCLP(discountAmt)}. ` : ''}${shippingFee > 0 ? `Flete: +${formatCLP(shippingFee)}. ` : (hasFreeShipping ? 'Envío Gratis. ' : '')}Costo base: ${formatCLP(bCost)})">
+              <div class="batch-mobile-stat" title="Total a pagar al proveedor (${bSavedAmt > 0 ? `Desc. aplicado: -${formatCLP(bSavedAmt)}. ` : ''}${shippingFee > 0 ? `Flete: +${formatCLP(shippingFee)}. ` : (hasFreeShipping ? 'Envío Gratis. ' : '')}Costo base: ${formatCLP(bOriginalCost)})">
                 <span class="stat-label">Total Prov</span>
                 <span class="stat-value val-cost">${formatCLP(totalCostoFinal)}</span>
               </div>
@@ -1706,8 +1941,14 @@ function updateMetrics(rows) {
 
   rows.forEach(r => {
     totalVentas += r.precioVenta;
-    totalCostos += r.costo;
-    totalGanancias += r.ganancia;
+    if (resolveSupplierBatch(r).isPending) {
+      const eff = getEffectivePendingFinancials(r);
+      totalCostos += eff.effectiveCosto;
+      totalGanancias += eff.effectiveGanancia;
+    } else {
+      totalCostos += r.costo;
+      totalGanancias += r.ganancia;
+    }
     totalUnidades += r.qty;
   });
 
@@ -2511,14 +2752,20 @@ tableBody.addEventListener("change", async event => {
 // ==========================================================================
 // 7.1 CONTROL Y GESTIÓN DE LOTES / PEDIDOS AL PROVEEDOR
 // ==========================================================================
+const activeBatchSummaryItemsMap = new Map();
 
-// Extrae el resumen de perfumes pendientes agrupados únicamente por Código y Formato (ml)
-function getPendingSummaryItems() {
+// Extrae el resumen de perfumes pendientes agrupados por Código, Formato (ml) y condición de costo (Pagado vs Canje/Regalo)
+function getPendingSummaryItems(forceTuesday = null) {
   const pendingRows = allSaleRows.filter(r => resolveSupplierBatch(r).isPending);
   const summaryMap = new Map();
 
   pendingRows.forEach(r => {
-    const key = `${r.code}___${r.size}`;
+    const eff = getEffectivePendingFinancials(r, forceTuesday);
+    const isGiftOrCanje = isRowSupplierGiftOrCanje(r, eff.effectiveUnitCost);
+    const isClientGift = Boolean(r.esRegaloCliente || Number(r.precioVenta) === 0);
+    const costBucket = isGiftOrCanje ? "CANJE" : `PAID_${eff.effectiveUnitCost}`;
+    const key = `${r.code}___${r.size}___${costBucket}`;
+
     if (!summaryMap.has(key)) {
       summaryMap.set(key, {
         key: key,
@@ -2526,33 +2773,122 @@ function getPendingSummaryItems() {
         size: r.size,
         fragrance: r.fragrance || "",
         totalQty: 0,
+        unitCost: eff.effectiveUnitCost,
+        baseUnitCost: eff.baseUnitCost,
+        costSource: eff.costSource,
+        hasCustomCost: eff.hasCustomCost,
+        isGiftOrCanje: isGiftOrCanje,
+        hasClientGift: false,
+        totalCost: 0,
         rows: []
       });
     }
     const item = summaryMap.get(key);
-    item.totalQty += Number(r.qty) || 1;
+    item.totalQty += eff.qty;
+    item.totalCost += eff.effectiveCosto;
+    if (isClientGift) item.hasClientGift = true;
+    if (eff.hasCustomCost) item.hasCustomCost = true;
     item.rows.push(r);
   });
 
   const items = Array.from(summaryMap.values()).map(item => {
     const inCart = item.rows.length > 0 && item.rows.every(r => getStatusSlug(r.estado) === "encarrito");
+    const isFaltante = item.rows.length > 0 && item.rows.every(r => getStatusSlug(r.estado) === "faltante");
     return {
       ...item,
-      inCart: inCart
+      inCart: inCart,
+      isFaltante: isFaltante
     };
   });
 
-  // Ordenar alfabéticamente y numéricamente por código
-  items.sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }));
+  // Ordenar por código (numérico) y dejar pagados antes que canjes/regalos del mismo producto
+  items.sort((a, b) => {
+    const codeCmp = a.code.localeCompare(b.code, undefined, { numeric: true });
+    if (codeCmp !== 0) return codeCmp;
+    if (a.isGiftOrCanje !== b.isGiftOrCanje) return a.isGiftOrCanje ? 1 : -1;
+    return (b.unitCost || 0) - (a.unitCost || 0);
+  });
   return items;
 }
 
+function updateBatchModalTotalsPreview() {
+  const listEl = document.getElementById("batchModalItemsList");
+  const totalCostEl = document.getElementById("batchModalTotalCost");
+  const totalCostLabelEl = document.getElementById("batchModalTotalCostLabel");
+  const shippingNoteEl = document.getElementById("batchModalShippingNote");
+  if (!listEl || !totalCostEl) return;
+
+  const inputs = Array.from(listEl.querySelectorAll(".batch-cost-input"));
+  const hasCartItems = Array.from(listEl.querySelectorAll(".batch-item-row")).some(row => row.classList.contains("in-cart"));
+
+  let estimatedTotal = 0;
+  inputs.forEach(inp => {
+    const rowEl = inp.closest(".batch-item-row");
+    if (!rowEl) return;
+    if (hasCartItems && !rowEl.classList.contains("in-cart")) return;
+    const qty = Math.max(1, Number(inp.dataset.qty) || 1);
+    const unitVal = Math.max(0, Math.round(Number(inp.value) || 0));
+    estimatedTotal += unitVal * qty;
+
+    const subEl = rowEl.querySelector(".batch-cost-sub");
+    if (subEl && qty > 1 && unitVal > 0) {
+      subEl.textContent = `Sub: ${formatCLP(unitVal * qty)}`;
+    }
+  });
+
+  if (totalCostLabelEl) {
+    totalCostLabelEl.textContent = hasCartItems ? "En Carrito Prov.:" : "Total Prov. Est.:";
+  }
+  totalCostEl.textContent = formatCLP(estimatedTotal);
+
+  if (shippingNoteEl) {
+    const minShipping = Number(currentBalancesConfig?.envioGratisMinimo) || 120000;
+    const shippingFeeAmt = Number(currentBalancesConfig?.costoEnvioFijo) || 6000;
+    if (estimatedTotal === 0) {
+      shippingNoteEl.innerHTML = `<span style="color: #16a34a; font-weight: 600;">🎁 Solo canjes / regalos ($0 proveedor)</span>`;
+    } else if (estimatedTotal >= minShipping) {
+      shippingNoteEl.innerHTML = `<span style="color: #16a34a; font-weight: 600;">🎉 Envío gratis alcanzado (Meta: ${formatCLP(minShipping)})</span>`;
+    } else {
+      const diff = minShipping - estimatedTotal;
+      shippingNoteEl.innerHTML = `<span>🚚 Falta <strong>${formatCLP(diff)}</strong> para envío gratis (Flete: ${formatCLP(shippingFeeAmt)})</span>`;
+    }
+  }
+}
+
 // Renderizar el modal interactivo con el resumen de perfumes pendientes
-function renderSupplierBatchModal() {
+function renderSupplierBatchModal(syncTuesdayFromDate = false) {
   const modalEl = document.getElementById("modalSupplierBatch");
   if (!modalEl) return;
 
-  const summaryItems = getPendingSummaryItems();
+  const dateInput = document.getElementById("batchSupplierDate");
+  const chosenDate = (dateInput && dateInput.value) ? dateInput.value : getLocalTodayStr();
+  const d = new Date(chosenDate + "T12:00:00");
+  const isTue = (d.getDay() === 2);
+  const cbTuesday = document.getElementById("batchModalTuesdayDiscount");
+
+  if (cbTuesday && syncTuesdayFromDate) {
+    if (chosenDate === getLocalTodayStr()) {
+      cbTuesday.checked = isPendingTuesdayDiscountActive();
+    } else {
+      cbTuesday.checked = isTue || tuesdayBatches.has(chosenDate);
+    }
+  }
+
+  const useTuesday = cbTuesday ? cbTuesday.checked : isPendingTuesdayDiscountActive();
+  const discountPct = Number(currentBalancesConfig?.descuentoMartesPorcentaje) || 10;
+  const badgeDiscount = document.getElementById("batchModalDiscountBadge");
+  if (badgeDiscount) {
+    badgeDiscount.textContent = `-${discountPct}% proveedor`;
+  }
+  const tuesdayLabel = document.getElementById("batchModalTuesdayLabel");
+  if (tuesdayLabel) {
+    tuesdayLabel.textContent = `¿Pedido en Martes? (Aplica descuento del ${discountPct}% del proveedor)`;
+  }
+
+  const summaryItems = getPendingSummaryItems(useTuesday);
+  activeBatchSummaryItemsMap.clear();
+  summaryItems.forEach(it => activeBatchSummaryItemsMap.set(it.key, it));
+
   const totalUnitsEl = document.getElementById("batchModalTotalUnits");
   const cartUnitsEl = document.getElementById("batchModalCartUnits");
   const pendingUnitsEl = document.getElementById("batchModalPendingUnits");
@@ -2575,21 +2911,6 @@ function renderSupplierBatchModal() {
     }
   }
 
-  // Sincronizar estado del checkbox y etiqueta de descuento martes
-  const dateInput = document.getElementById("batchSupplierDate");
-  const chosenDate = (dateInput && dateInput.value) ? dateInput.value : new Date().toISOString().split("T")[0];
-  const d = new Date(chosenDate + "T12:00:00");
-  const isTue = (d.getDay() === 2);
-  const cbTuesday = document.getElementById("batchModalTuesdayDiscount");
-  if (cbTuesday) {
-    cbTuesday.checked = isTue || tuesdayBatches.has(chosenDate);
-  }
-  const discountPct = Number(currentBalancesConfig?.descuentoMartesPorcentaje) || 10;
-  const badgeDiscount = document.getElementById("batchModalDiscountBadge");
-  if (badgeDiscount) {
-    badgeDiscount.textContent = `-${discountPct}% proveedor`;
-  }
-
   if (listEl) {
     if (summaryItems.length === 0) {
       listEl.innerHTML = `
@@ -2599,35 +2920,62 @@ function renderSupplierBatchModal() {
       `;
     } else {
       listEl.innerHTML = summaryItems.map(item => {
-        const isFaltante = item.rows.some(r => getStatusSlug(r.estado) === "faltante");
+        const hasFaltante = item.rows.some(r => getStatusSlug(r.estado) === "faltante");
+        const rowClasses = [
+          "batch-item-row",
+          item.inCart ? "in-cart" : (item.isFaltante ? "is-faltante" : "is-pending"),
+          item.isGiftOrCanje ? "is-gift-item" : ""
+        ].filter(Boolean).join(" ");
+
+        const inputClasses = [
+          "batch-cost-input",
+          item.isGiftOrCanje ? "is-zero-cost" : (item.hasCustomCost ? "is-custom-cost" : "")
+        ].filter(Boolean).join(" ");
+
+        let subLabel = "";
+        if (item.isGiftOrCanje) {
+          subLabel = "Sin costo ($0)";
+        } else if (item.totalQty > 1) {
+          subLabel = `Sub: ${formatCLP(item.totalCost)}`;
+        } else if (item.costSource === "tuesday") {
+          subLabel = `Norm: ${formatCLP(item.baseUnitCost)} (-${discountPct}%)`;
+        } else if (item.hasCustomCost) {
+          subLabel = `Norm: ${formatCLP(item.baseUnitCost)}`;
+        }
+
         return `
-        <div class="batch-item-row ${item.inCart ? 'in-cart' : 'is-pending'}" data-key="${item.key}">
+        <div class="${rowClasses}" data-key="${escapeAttr(item.key)}">
           <div class="batch-col-code">
-            <span class="code-chip" title="${item.fragrance}">${item.code}</span>
+            <span class="code-chip" title="${escapeAttr(item.fragrance)}">${escapeAttr(item.code)}</span>
           </div>
-          <div class="batch-col-name" style="flex: 1; min-width: 130px;">
-            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
-              <strong class="item-name" style="font-size: 0.85rem; color: var(--text-title);" title="${item.fragrance}">${item.fragrance}</strong>
-              ${isFaltante ? `<span class="badge-faltante-item" style="font-size: 0.68rem; color: #dc2626; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.25); padding: 1px 6px; border-radius: 4px; font-weight: 700;">Faltante anterior</span>` : ''}
+          <div class="batch-col-name">
+            <div style="display: flex; align-items: center; gap: 5px; flex-wrap: wrap;">
+              <strong class="item-name" style="font-size: 0.84rem; color: var(--text-title);" title="${escapeAttr(item.fragrance)}">${escapeAttr(item.fragrance)}</strong>
+              ${item.isGiftOrCanje ? `<span class="badge-canje-modal" title="Canje de puntos o regalo del proveedor ($0) — no pedir como producto pagado">🎁 CANJE / REGALO ($0)</span>` : ''}
+              ${item.hasClientGift ? `<span class="badge-regalo-cliente-modal" title="Regalo para el cliente ($0 venta)">✨ Regalo cliente</span>` : ''}
+              ${hasFaltante ? `<span class="badge-faltante-item" style="font-size: 0.68rem; color: #dc2626; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.25); padding: 1px 6px; border-radius: 4px; font-weight: 700;">Faltante</span>` : ''}
             </div>
           </div>
           <div class="batch-col-size">
-            <span class="size-tag">${item.size}</span>
+            <span class="size-tag">${escapeAttr(item.size)}</span>
           </div>
           <div class="batch-col-qty">
             <strong class="qty-badge">${item.totalQty} un.</strong>
           </div>
+          <div class="batch-col-cost">
+            <div class="batch-cost-input-wrap">
+              <input type="number" min="0" step="100" class="${inputClasses}" data-action="batch-item-cost-input" data-key="${escapeAttr(item.key)}" data-qty="${item.totalQty}" value="${item.unitCost}" title="Costo unitario proveedor (puedes editar si tiene un descuento mayor o poner 0 si es canje/regalo)">
+              ${item.hasCustomCost ? `<button type="button" class="btn-reset-item-cost" data-action="batch-reset-item-cost" data-key="${escapeAttr(item.key)}" title="Restablecer costo automático">↺</button>` : ''}
+            </div>
+            ${subLabel ? `<span class="batch-cost-sub">${subLabel}</span>` : ''}
+          </div>
           <div class="batch-col-action">
-            <button type="button" class="btn-cart-toggle ${item.inCart ? 'state-cart' : 'state-pending'}" data-action="toggle-item-cart" data-key="${item.key}" title="${item.inCart ? 'En Carrito (clic para volver a Pendiente)' : 'Pendiente (clic para pasar a Carrito)'}">
-              ${item.inCart ? `
-                <i data-lucide="shopping-cart" style="width: 13px; height: 13px;"></i>
-                <span>En Carrito ✓</span>
-              ` : `
-                <i data-lucide="clock" style="width: 13px; height: 13px;"></i>
-                <span>Pendiente</span>
-                <i data-lucide="arrow-right" style="width: 11px; height: 11px;"></i>
-                <i data-lucide="shopping-cart" style="width: 13px; height: 13px;"></i>
-              `}
+            <button type="button" class="btn-cart-icon-toggle ${item.inCart ? 'state-cart' : 'state-pending'}" data-action="toggle-item-cart" data-key="${escapeAttr(item.key)}" title="${item.inCart ? 'En Carrito (clic para volver a Pendiente)' : 'Pasar a Carrito'}" aria-label="${item.inCart ? 'Quitar del carrito' : 'Pasar a Carrito'}">
+              <i data-lucide="shopping-cart" style="width: 15px; height: 15px;"></i>
+            </button>
+            <button type="button" class="btn-faltante-toggle ${item.isFaltante ? 'is-active' : ''}" data-action="toggle-item-faltante" data-key="${escapeAttr(item.key)}" title="${item.isFaltante ? 'Quitar Faltante (volver a Pendiente)' : 'Marcar como Faltante'}">
+              <i data-lucide="alert-triangle" style="width: 12px; height: 12px;"></i>
+              <span>Faltante</span>
             </button>
           </div>
         </div>
@@ -2636,6 +2984,7 @@ function renderSupplierBatchModal() {
     }
   }
 
+  updateBatchModalTotalsPreview();
   ensureLucideIconsReady();
 }
 
@@ -2652,10 +3001,10 @@ document.addEventListener("click", event => {
 
   const dateInput = document.getElementById("batchSupplierDate");
   if (dateInput && !dateInput.value) {
-    dateInput.value = new Date().toISOString().split("T")[0];
+    dateInput.value = getLocalTodayStr();
   }
 
-  renderSupplierBatchModal();
+  renderSupplierBatchModal(true);
 
   const modalEl = document.getElementById("modalSupplierBatch");
   if (modalEl) modalEl.hidden = false;
@@ -2670,52 +3019,187 @@ document.addEventListener("click", event => {
   if (msg) showToast(msg);
 });
 
-// Listener de cambio de fecha en el modal de pedido proveedor para auto-detectar martes
+// Toggle descuento de Martes en la cabecera de PENDIENTES
+document.addEventListener("change", event => {
+  const toggle = event.target.closest("#togglePendingTuesdayDiscount");
+  if (!toggle) return;
+
+  setPendingTuesdayDiscountActive(toggle.checked);
+  applyFilters();
+  const discountPct = Number(currentBalancesConfig?.descuentoMartesPorcentaje) || 10;
+  showToast(toggle.checked
+    ? `Descuento Martes (-${discountPct}%) aplicado en Pendientes ✓`
+    : "Mostrando costos normales de catálogo en Pendientes");
+});
+
+// Edición inline de costo unitario directamente en la tabla de PENDIENTES
+document.addEventListener("click", event => {
+  const editBtn = event.target.closest('[data-action="edit-pending-cost"]');
+  if (editBtn) {
+    const wrap = editBtn.closest(".pending-cost-cell-wrap");
+    if (!wrap) return;
+    const saleId = editBtn.dataset.saleId || "";
+    const code = editBtn.dataset.code || "";
+    const size = editBtn.dataset.size || "";
+    const currentUnitCost = Number(editBtn.dataset.currentUnitCost) || 0;
+
+    wrap.innerHTML = `
+      <form class="pending-cost-inline-form" data-sale-id="${escapeAttr(saleId)}" data-code="${escapeAttr(code)}" data-size="${escapeAttr(size)}">
+        <input type="number" min="0" step="100" class="pending-cost-inline-input" value="${currentUnitCost}" aria-label="Costo unitario proveedor">
+        <button type="submit" class="btn-inline-cost-action save" title="Guardar costo">✓</button>
+        <button type="button" class="btn-inline-cost-action cancel" data-action="cancel-pending-cost" title="Cancelar">✕</button>
+      </form>
+    `;
+    const input = wrap.querySelector(".pending-cost-inline-input");
+    if (input) {
+      input.focus();
+      input.select();
+    }
+    return;
+  }
+
+  if (event.target.closest('[data-action="cancel-pending-cost"]')) {
+    applyFilters();
+    return;
+  }
+
+  const resetBtn = event.target.closest('[data-action="reset-pending-cost"]');
+  if (resetBtn) {
+    clearPendingCustomCost(resetBtn.dataset.saleId, resetBtn.dataset.code, resetBtn.dataset.size);
+    applyFilters();
+    showToast("Costo restablecido al valor automático ✓");
+  }
+});
+
+document.addEventListener("submit", event => {
+  const form = event.target.closest(".pending-cost-inline-form");
+  if (!form) return;
+  event.preventDefault();
+
+  const input = form.querySelector(".pending-cost-inline-input");
+  const rawVal = input ? input.value.trim() : "";
+  if (rawVal === "" || isNaN(Number(rawVal)) || Number(rawVal) < 0) {
+    applyFilters();
+    return;
+  }
+
+  setPendingCustomCost(form.dataset.saleId, form.dataset.code, form.dataset.size, Number(rawVal));
+  applyFilters();
+  showToast("Costo unitario ajustado solo para Pendientes ✓");
+});
+
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && event.target.closest(".pending-cost-inline-input")) {
+    applyFilters();
+  }
+});
+
+// Listener de cambio de fecha y checkbox de descuento martes en el modal de pedido proveedor
 const batchSupplierDateInput = document.getElementById("batchSupplierDate");
 if (batchSupplierDateInput) {
   batchSupplierDateInput.addEventListener("change", () => {
-    const chosenVal = batchSupplierDateInput.value;
-    if (chosenVal) {
-      const d = new Date(chosenVal + "T12:00:00");
-      const isTue = (d.getDay() === 2);
-      const cb = document.getElementById("batchModalTuesdayDiscount");
-      if (cb) cb.checked = isTue || tuesdayBatches.has(chosenVal);
-    }
+    renderSupplierBatchModal(true);
   });
 }
 
-// Modificar el estado de un perfume individual (Pendiente <-> En Carrito)
-document.addEventListener("click", async event => {
-  const btn = event.target.closest('[data-action="toggle-item-cart"]');
-  if (!btn) return;
+const batchModalTuesdayCheckbox = document.getElementById("batchModalTuesdayDiscount");
+if (batchModalTuesdayCheckbox) {
+  batchModalTuesdayCheckbox.addEventListener("change", () => {
+    setPendingTuesdayDiscountActive(batchModalTuesdayCheckbox.checked);
+    renderSupplierBatchModal(false);
+    applyFilters();
+  });
+}
 
-  const key = btn.dataset.key;
-  const summaryItems = getPendingSummaryItems();
-  const targetItem = summaryItems.find(it => it.key === key);
+// Edición en vivo del costo unitario desde el modal "Pasar Pedido a Proveedor"
+document.addEventListener("input", event => {
+  if (event.target.closest('[data-action="batch-item-cost-input"]')) {
+    updateBatchModalTotalsPreview();
+  }
+});
+
+document.addEventListener("change", event => {
+  const inp = event.target.closest('[data-action="batch-item-cost-input"]');
+  if (!inp) return;
+
+  const key = inp.dataset.key;
+  const targetItem = activeBatchSummaryItemsMap.get(key);
   if (!targetItem) return;
 
-  const nextStatus = targetItem.inCart ? "Pendiente" : "en carrito";
+  const rawVal = inp.value.trim();
+  const parsed = rawVal === "" ? targetItem.baseUnitCost : Math.max(0, Math.round(Number(rawVal) || 0));
 
-  // Actualizar en memoria local
+  targetItem.rows.forEach(r => {
+    setPendingCustomCost(r.saleId, r.code, r.size, parsed);
+  });
+
+  renderSupplierBatchModal(false);
+  applyFilters();
+});
+
+document.addEventListener("click", event => {
+  const resetBtn = event.target.closest('[data-action="batch-reset-item-cost"]');
+  if (!resetBtn) return;
+
+  const key = resetBtn.dataset.key;
+  const targetItem = activeBatchSummaryItemsMap.get(key);
+  if (!targetItem) return;
+
+  targetItem.rows.forEach(r => {
+    clearPendingCustomCost(r.saleId, r.code, r.size);
+  });
+
+  renderSupplierBatchModal(false);
+  applyFilters();
+});
+
+async function updateBatchSummaryItemStatus(targetItem, nextStatus, toastMsg = "") {
+  if (!targetItem) return;
+
   targetItem.rows.forEach(r => {
     r.estado = nextStatus;
   });
 
-  // Re-renderizar modal y actualizar la tabla principal
-  renderSupplierBatchModal();
+  renderSupplierBatchModal(false);
   applyFilters();
+  if (toastMsg) showToast(toastMsg);
 
-  // Guardar en Firestore atómicamente por saleId
   try {
     const rowUpdates = targetItem.rows.map(r => ({
       saleId: r.saleId,
       code: r.code,
+      size: r.size,
       changes: { estado: nextStatus }
     }));
     await updateMultipleSaleRows(rowUpdates);
   } catch (err) {
     console.error("Error al actualizar estado en Firestore:", err);
     showToast("Error al sincronizar con Firestore: " + err.message);
+  }
+}
+
+// Modificar el estado de un perfume individual (Pendiente <-> En Carrito / Faltante)
+document.addEventListener("click", async event => {
+  const cartBtn = event.target.closest('[data-action="toggle-item-cart"]');
+  if (cartBtn) {
+    const key = cartBtn.dataset.key;
+    const targetItem = activeBatchSummaryItemsMap.get(key) || getPendingSummaryItems().find(it => it.key === key);
+    if (!targetItem) return;
+    const nextStatus = targetItem.inCart ? "Pendiente" : "en carrito";
+    await updateBatchSummaryItemStatus(targetItem, nextStatus);
+    return;
+  }
+
+  const faltanteBtn = event.target.closest('[data-action="toggle-item-faltante"]');
+  if (faltanteBtn) {
+    const key = faltanteBtn.dataset.key;
+    const targetItem = activeBatchSummaryItemsMap.get(key) || getPendingSummaryItems().find(it => it.key === key);
+    if (!targetItem) return;
+    const nextStatus = targetItem.isFaltante ? "Pendiente" : "Faltante";
+    const msg = nextStatus === "Faltante"
+      ? `${targetItem.code} marcado como Faltante ✓`
+      : `${targetItem.code} vuelto a Pendiente ✓`;
+    await updateBatchSummaryItemStatus(targetItem, nextStatus, msg);
   }
 });
 
@@ -2733,13 +3217,14 @@ document.addEventListener("click", async event => {
         rowUpdates.push({
           saleId: r.saleId,
           code: r.code,
+          size: r.size,
           changes: { estado: "en carrito" }
         });
       }
     });
   });
 
-  renderSupplierBatchModal();
+  renderSupplierBatchModal(false);
   applyFilters();
 
   if (rowUpdates.length > 0) {
@@ -2766,13 +3251,14 @@ document.addEventListener("click", async event => {
         rowUpdates.push({
           saleId: r.saleId,
           code: r.code,
+          size: r.size,
           changes: { estado: "Pendiente" }
         });
       }
     });
   });
 
-  renderSupplierBatchModal();
+  renderSupplierBatchModal(false);
   applyFilters();
 
   if (rowUpdates.length > 0) {
@@ -2807,8 +3293,10 @@ if (btnConfirmBatch) {
     }
 
     const dateInput = document.getElementById("batchSupplierDate");
-    const chosenDate = (dateInput && dateInput.value) ? dateInput.value : new Date().toISOString().split("T")[0];
+    const chosenDate = (dateInput && dateInput.value) ? dateInput.value : getLocalTodayStr();
     const batchId = "PROV-" + chosenDate;
+    const cbTuesday = document.getElementById("batchModalTuesdayDiscount");
+    const isTuesdayChecked = Boolean(cbTuesday && cbTuesday.checked);
 
     btnConfirmBatch.disabled = true;
     btnConfirmBatch.innerHTML = `<i data-lucide="loader" class="spin"></i> Guardando nuevo pedido...`;
@@ -2819,31 +3307,56 @@ if (btnConfirmBatch) {
       const seenConfirmKeys = new Set();
 
       rowsToFinalize.forEach(r => {
-        const key = `${r.saleId}_${r.code}`;
+        const key = `${r.saleId}_${r.code}_${r.size}`;
         if (seenConfirmKeys.has(key)) return;
         seenConfirmKeys.add(key);
 
-        // Actualizar en memoria local: en el historial como todos en modo pedido
+        const eff = getEffectivePendingFinancials(r, isTuesdayChecked);
+        const qty = eff.qty;
+        const unitPrice = Math.round((Number(r.precioVenta) || 0) / qty);
+        const finalUnitCost = eff.effectiveUnitCost;
+        const finalUnitProfit = Math.max(0, unitPrice - finalUnitCost);
+        const appliedTuesday = Boolean(isTuesdayChecked && !eff.hasCustomCost && eff.baseUnitCost > 0 && finalUnitCost < eff.baseUnitCost);
+        const appliedCustom = Boolean(eff.hasCustomCost);
+
+        // Actualizar en memoria local: en el historial como todos en modo pedido con el costo real pagado
         r.estado = "Pedido";
         r.fechaPedidoProveedor = chosenDate;
         r.idPedidoProveedor = batchId;
+        r.costo = finalUnitCost * qty;
+        r.ganancia = finalUnitProfit * qty;
+        r.esCostoCero = (finalUnitCost === 0);
+        r.unitCostOriginal = eff.baseUnitCost;
+        r.descuentoMartesAplicado = appliedTuesday;
+        r.costoEspecialProveedor = appliedCustom;
 
         rowUpdates.push({
           saleId: r.saleId,
           code: r.code,
+          size: r.size,
           changes: {
             estado: "Pedido",
             fechaPedidoProveedor: chosenDate,
-            idPedidoProveedor: batchId
+            idPedidoProveedor: batchId,
+            unitCost: finalUnitCost,
+            unitProfit: finalUnitProfit,
+            subtotalCosto: finalUnitCost * qty,
+            subtotalGanancia: finalUnitProfit * qty,
+            esCostoCero: finalUnitCost === 0,
+            unitCostOriginal: eff.baseUnitCost,
+            descuentoMartesAplicado: appliedTuesday,
+            costoEspecialProveedor: appliedCustom
           }
         });
       });
 
       await updateMultipleSaleRows(rowUpdates);
 
+      // Limpiar overrides temporales de los ítems ya finalizados
+      rowsToFinalize.forEach(r => clearPendingCustomCost(r.saleId, r.code, r.size));
+
       // Persistir descuento martes si estaba marcado en el modal
-      const cbTuesday = document.getElementById("batchModalTuesdayDiscount");
-      if (cbTuesday && cbTuesday.checked) {
+      if (isTuesdayChecked) {
         tuesdayBatches.add(chosenDate);
       } else {
         tuesdayBatches.delete(chosenDate);
@@ -2855,6 +3368,7 @@ if (btnConfirmBatch) {
 
       showToast(`¡Nuevo pedido finalizado! (${rowsToFinalize.length} productos guardados en el historial en modo Pedido para el ${chosenDate}) ✓`);
       applyFilters();
+      renderAnalyticsDashboard(allSaleRows);
     } catch (err) {
       alert("Error al finalizar el pedido al proveedor: " + err.message);
     } finally {

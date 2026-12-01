@@ -509,7 +509,7 @@
 
   <!-- Modal Resumen y Pasar Pedido al Proveedor -->
   <div id="modalSupplierBatch" class="modal-overlay" hidden>
-    <div class="modal-content modal-batch-content" style="max-width: 580px; width: 95%;">
+    <div class="modal-content modal-batch-content" style="max-width: 740px; width: 96%;">
       <div class="modal-header">
         <div style="display: flex; align-items: center; gap: 10px;">
           <span class="supplier-status-icon ordered-icon"><i data-lucide="package-plus"></i></span>
@@ -519,7 +519,7 @@
       </div>
       <div class="modal-batch-body" style="padding: 12px 0;">
         <p style="font-size: 0.86rem; color: var(--text-muted); margin-bottom: 12px; line-height: 1.4;">
-          Resumen consolidado de perfumes pendientes. Pasa a <strong style="color: #ea580c;">Carrito</strong> cada perfume a medida que lo agregues en el proveedor. Al finalizar, se guardará como nuevo pedido en el historial en modo <strong style="color: var(--gold-primary);">Pedido</strong>.
+          Resumen consolidado de perfumes pendientes. Pasa a <strong style="color: #ea580c;">Carrito</strong> cada perfume a medida que lo agregues en el proveedor. Puedes editar el costo unitario si algún perfume tiene un descuento mayor, y los marcados como <strong style="color: #16a34a;">Regalo / Canje ($0)</strong> aparecen separados para no pedirlos como pagados.
         </p>
 
         <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap;">
@@ -543,7 +543,7 @@
         <div style="margin-bottom: 12px; padding: 8px 12px; background: rgba(147, 51, 234, 0.08); border: 1px solid rgba(147, 51, 234, 0.25); border-radius: var(--radius-sm); display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
           <label class="checkbox-label" style="display: flex; align-items: center; gap: 6px; font-size: 0.82rem; font-weight: 700; cursor: pointer; margin: 0; color: #9333ea;">
             <input type="checkbox" id="batchModalTuesdayDiscount" checked>
-            <span>¿Pedido en Martes? (Aplica descuento del 10% del proveedor)</span>
+            <span id="batchModalTuesdayLabel">¿Pedido en Martes? (Aplica descuento del 10% del proveedor)</span>
           </label>
           <span id="batchModalDiscountBadge" style="font-size: 0.72rem; font-weight: 700; color: #9333ea; background: rgba(147, 51, 234, 0.15); padding: 2px 7px; border-radius: 4px;">-10% proveedor</span>
         </div>
@@ -564,13 +564,20 @@
             <span class="stat-label">Pendientes:</span>
             <span id="batchModalPendingUnits" class="stat-value highlight-pending">0 un.</span>
           </div>
+          <div class="batch-stat-divider"></div>
+          <div class="batch-stat-item" title="Costo estimado a pagar al proveedor por los ítems en carrito (o total pendientes si no hay ítems en carrito)">
+            <span class="stat-label" id="batchModalTotalCostLabel">Total Prov.:</span>
+            <span id="batchModalTotalCost" class="stat-value" style="color: var(--gold-primary);">$0</span>
+          </div>
         </div>
 
-        <!-- Cabecera de la lista de resumen (Código, Formato/ml, Cantidad, Estado) -->
+        <!-- Cabecera de la lista de resumen -->
         <div class="batch-items-table-header">
           <span class="batch-col-code">Código</span>
+          <span class="batch-col-name">Perfume</span>
           <span class="batch-col-size">Formato</span>
-          <span class="batch-col-qty">Cantidad</span>
+          <span class="batch-col-qty">Cant.</span>
+          <span class="batch-col-cost">Costo Unit.</span>
           <span class="batch-col-action">Estado</span>
         </div>
 
@@ -579,11 +586,14 @@
           <!-- Filas de perfumes generadas dinámicamente -->
         </div>
       </div>
-      <div style="display: flex; justify-content: flex-end; gap: 10px; border-top: 1px solid var(--border-color); padding-top: 14px; margin-top: 10px;">
-        <button type="button" class="btn-secondary" data-action="close-batch-modal">Cancelar</button>
-        <button type="button" class="btn-primary btn-batch-finalize" id="btnConfirmSupplierBatch">
-          <i data-lucide="check" aria-hidden="true"></i> <span id="btnConfirmBatchText">Finalizar</span>
-        </button>
+      <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; border-top: 1px solid var(--border-color); padding-top: 14px; margin-top: 10px; flex-wrap: wrap;">
+        <span id="batchModalShippingNote" style="font-size: 0.78rem; color: var(--text-muted);"></span>
+        <div style="display: flex; gap: 10px; margin-left: auto;">
+          <button type="button" class="btn-secondary" data-action="close-batch-modal">Cancelar</button>
+          <button type="button" class="btn-primary btn-batch-finalize" id="btnConfirmSupplierBatch">
+            <i data-lucide="check" aria-hidden="true"></i> <span id="btnConfirmBatchText">Finalizar</span>
+          </button>
+        </div>
       </div>
     </div>
   </div>
