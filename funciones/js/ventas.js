@@ -533,7 +533,7 @@ function buildPaymentReminderText(row, unpaidList) {
     const qtyStr = (target.qty && target.qty > 1) ? ` x${target.qty}` : "";
     const perfumeInfo = target.fragrance ? `• ${codeStr}${target.fragrance}${sizeStr}${qtyStr}` : "• Tu pedido de perfume";
 
-    return `¡Hola ${firstName}! 👋🌸 Te saludamos de Notes & Sillage.
+    return `¡Hola ${firstName}! Te saludamos de Notes & Sillage.
 
 Te escribimos con mucho agrado respecto a tu pedido entregado:
 ${perfumeInfo}
@@ -541,14 +541,14 @@ ${perfumeInfo}
 El total pendiente de transferencia es: ${totalStr}
 
 Puedes transferir directamente a los siguientes datos de cuenta:
-🏦 Banco / Billetera: ${bank.banco}
-📋 Tipo de cuenta: ${bank.tipoCuenta}
-🔢 N° de cuenta: ${bank.numeroCuenta}
-👤 Titular: ${bank.titular}
-🆔 RUT: ${bank.rut}
-📧 Correo: ${bank.email}
+Banco / Billetera: ${bank.banco}
+Tipo de cuenta: ${bank.tipoCuenta}
+N° de cuenta: ${bank.numeroCuenta}
+Titular: ${bank.titular}
+RUT: ${bank.rut}
+Correo: ${bank.email}
 
-Una vez realizada la transferencia, por favor envíanos el comprobante por este medio. ¡Muchas gracias por tu preferencia y que disfrutes muchísimo tu perfume! ✨`;
+Una vez realizada la transferencia, por favor envíanos el comprobante por este medio. ¡Muchas gracias por tu preferencia y que disfrutes muchísimo tu perfume!`;
   }
 
   // Si hay 2 o más pedidos sin pagar: resumen agrupado y total acumulado
@@ -568,7 +568,7 @@ Una vez realizada la transferencia, por favor envíanos el comprobante por este 
     ? `${unpaidOrders.length} pedidos (${totalUnits} perfumes)`
     : `${unpaidOrders.length} pedidos`;
 
-  return `¡Hola ${firstName}! 👋🌸 Te saludamos de Notes & Sillage.
+  return `¡Hola ${firstName}! Te saludamos de Notes & Sillage.
 
 Te escribimos con mucho agrado respecto a tus pedidos entregados pendientes de pago (${countLabel}):
 ${linesList}
@@ -576,14 +576,14 @@ ${linesList}
 El total acumulado a transferir es: ${totalStr}
 
 Puedes transferir directamente a los siguientes datos de cuenta:
-🏦 Banco / Billetera: ${bank.banco}
-📋 Tipo de cuenta: ${bank.tipoCuenta}
-🔢 N° de cuenta: ${bank.numeroCuenta}
-👤 Titular: ${bank.titular}
-🆔 RUT: ${bank.rut}
-📧 Correo: ${bank.email}
+Banco / Billetera: ${bank.banco}
+Tipo de cuenta: ${bank.tipoCuenta}
+N° de cuenta: ${bank.numeroCuenta}
+Titular: ${bank.titular}
+RUT: ${bank.rut}
+Correo: ${bank.email}
 
-Una vez realizada la transferencia, por favor envíanos el comprobante por este medio. ¡Muchas gracias por tu preferencia y que disfrutes muchísimo tus perfumes! ✨`;
+Una vez realizada la transferencia, por favor envíanos el comprobante por este medio. ¡Muchas gracias por tu preferencia y que disfrutes muchísimo tus perfumes!`;
 }
 
 function formatWaDigits(phone) {
@@ -676,19 +676,19 @@ function buildMissingProductMessage(targetItem, alt1, alt2) {
   const alt1Price = getMissingAlternativePrice(alt1, size);
   const alt2Price = getMissingAlternativePrice(alt2, size);
 
-  return `${greeting} 👋🌸
+  return `${greeting}
 
 Te escribimos de Notes & Sillage con mucha pena: el perfume [${targetItem.code}] ${targetItem.fragrance} (${size}) se encuentra agotado al hacer el pedido.
 
 Para que puedas elegir, tenemos estas opciones:
-1️⃣ ${alt1 ? `[${alt1.code}] ${alt1.name}` : "Primera alternativa"} (${size}) — ${formatCLP(alt1Price)}
-2️⃣ ${alt2 ? `[${alt2.code}] ${alt2.name}` : "Segunda alternativa"} (${size}) — ${formatCLP(alt2Price)}
-3️⃣ Cancelar el pedido
-4️⃣ Dejarlo para el próximo pedido
+1. ${alt1 ? `[${alt1.code}] ${alt1.name}` : "Primera alternativa"} (${size}) — ${formatCLP(alt1Price)}
+2. ${alt2 ? `[${alt2.code}] ${alt2.name}` : "Segunda alternativa"} (${size}) — ${formatCLP(alt2Price)}
+3. Cancelar el pedido
+4. Dejarlo para el próximo pedido
 
 Responde con 1, 2, 3 o 4. Si no recibimos respuesta, el perfume quedará automáticamente marcado como Faltante para el próximo pedido.
 
-Gracias por tu preferencia ✨`;
+Gracias por tu preferencia`;
 }
 
 ["missingProductAlternative1", "missingProductAlternative2"].forEach(id => {
@@ -880,8 +880,8 @@ function buildReceivedOrderMessage(row, receivedList) {
   const rawName = (row.clientName || "").trim();
   const firstName = (rawName && rawName.toLowerCase() !== "cliente") ? rawName.split(" ")[0] : "";
   const greeting = firstName
-    ? `¡Hola ${firstName}! 👋🌸 Te saludamos de Notes & Sillage.`
-    : `¡Hola! 👋🌸 Te saludamos de Notes & Sillage.`;
+    ? `¡Hola ${firstName}! Te saludamos de Notes & Sillage.`
+    : `¡Hola! Te saludamos de Notes & Sillage.`;
 
   const list = (receivedList && receivedList.length > 0) ? receivedList : getCustomerReceivedOrders(row);
 
@@ -897,7 +897,7 @@ function buildReceivedOrderMessage(row, receivedList) {
 Te escribimos con mucho agrado para informarte que tu pedido ya está recepcionado:
 ${perfumeInfo}
 
-En el transcurso de la semana nos pondremos en contacto contigo para su entrega. ¡Muchas gracias por tu preferencia! ✨`;
+En el transcurso de la semana nos pondremos en contacto contigo para su entrega. ¡Muchas gracias por tu preferencia!`;
   }
 
   // Si hay 2 o más pedidos recepcionados del cliente: detalle agrupado
@@ -913,7 +913,7 @@ En el transcurso de la semana nos pondremos en contacto contigo para su entrega.
 Te escribimos con mucho agrado para informarte que tus pedidos ya están recepcionados:
 ${linesList}
 
-En el transcurso de la semana nos pondremos en contacto contigo para su entrega. ¡Muchas gracias por tu preferencia! ✨`;
+En el transcurso de la semana nos pondremos en contacto contigo para su entrega. ¡Muchas gracias por tu preferencia!`;
 }
 
 // Verificar y guardar si ya se envió el aviso de recepción
