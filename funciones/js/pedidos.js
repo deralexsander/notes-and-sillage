@@ -159,8 +159,9 @@ function buildOrdersFromSales(salesList) {
 
     items.forEach(item => {
       const slug = getStatusSlug(item.estado || sale.estado);
-      // Solo perfumes que efectivamente fueron pedidos, recepcionados o entregados
-      const isOrdered = slug === "pedido" || slug === "entregado" || slug === "recibido" || slug === "recepcionado" || slug === "encamino";
+      const hasSupplierBatch = Boolean(item.fechaPedidoProveedor || sale.fechaPedidoProveedor);
+      // Incluir cancelados solo cuando ya están asignados explícitamente a un lote.
+      const isOrdered = slug === "pedido" || slug === "entregado" || slug === "recibido" || slug === "recepcionado" || slug === "encamino" || (slug === "cancelado" && hasSupplierBatch);
       if (!isOrdered) return;
 
       // Extraer fecha original de la venta para respetar el corte histórico (<= 2026-11-08)
@@ -175,7 +176,7 @@ function buildOrdersFromSales(salesList) {
           saleDateStr = `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
         }
       }
-      if (saleDateStr && saleDateStr <= "2026-11-08") return;
+      if (saleDateStr && saleDateStr <= "2026-11-08" && !hasSupplierBatch) return;
 
       // Obtener fecha del lote o de la venta
       const batchDate = item.fechaPedidoProveedor || sale.fechaPedidoProveedor || saleDateStr;
@@ -184,14 +185,17 @@ function buildOrdersFromSales(salesList) {
       if (!batchDate || batchDate <= "2026-11-08") return;
 
       const qty = Number(item.qty) || 1;
-      const unitCost = Number(item.unitCost) || 0;
+      const isCancelled = slug === "cancelado";
+      const unitCost = isCancelled ? 0 : (Number(item.unitCost) || 0);
       const isGift = Boolean(
-        item.isGift ||
-        item.esCostoCero ||
-        unitCost === 0 ||
-        (item.name && item.name.toLowerCase().includes("[regalo]")) ||
-        (item.name && item.name.toLowerCase().includes("[puntos]")) ||
-        (item.name && item.name.toLowerCase().includes("[canje]"))
+        !isCancelled && (
+          item.isGift ||
+          item.esCostoCero ||
+          unitCost === 0 ||
+          (item.name && item.name.toLowerCase().includes("[regalo]")) ||
+          (item.name && item.name.toLowerCase().includes("[puntos]")) ||
+          (item.name && item.name.toLowerCase().includes("[canje]"))
+        )
       );
 
       // Normalizar formato de tamaño (ej. "50 ML")
@@ -214,6 +218,7 @@ function buildOrdersFromSales(salesList) {
         costoEspecialProveedor: Boolean(item.costoEspecialProveedor),
         subtotal: isGift ? 0 : (unitCost * qty),
         isGift: isGift,
+        isCancelled: isCancelled,
         estado: item.estado || sale.estado || "Pedido",
         batchDate: batchDate
       });
@@ -267,7 +272,7 @@ function buildOrdersFromSales(salesList) {
     // Consolidar ítems del lote
     const itemsMap = {};
     bRows.forEach(r => {
-      const key = `${r.code}___${r.size}___${r.isGift ? 'GIFT' : r.unitCost}`;
+      const key = `${r.code}___${r.size}___${r.isCancelled ? 'CANCELLED' : (r.isGift ? 'GIFT' : r.unitCost)}`;
       if (!itemsMap[key]) {
         itemsMap[key] = {
           sku: r.code,
@@ -278,7 +283,8 @@ function buildOrdersFromSales(salesList) {
           unitPrice: r.unitCost,
           subtotal: 0,
           isGift: r.isGift,
-          status: r.isGift ? "Regalo ($0)" : (r.estado || "Facturado"),
+          isCancelled: r.isCancelled,
+          status: r.isCancelled ? "Cancelado" : (r.isGift ? "Regalo ($0)" : (r.estado || "Facturado")),
           clients: []
         };
       }
@@ -294,9 +300,11 @@ function buildOrdersFromSales(salesList) {
       clientsText: it.clients.join(", ")
     }));
 
-    const totalItems = items.reduce((sum, it) => sum + it.qty, 0);
+    const totalItems = items.filter(it => !it.isCancelled).reduce((sum, it) => sum + it.qty, 0);
+    const cancelledItems = items.filter(it => it.isCancelled).reduce((sum, it) => sum + it.qty, 0);
     const giftItems = items.filter(it => it.isGift).reduce((sum, it) => sum + it.qty, 0);
-    const hasPerItemCostData = bRows.some(r => r.unitCostOriginal !== undefined || r.descuentoMartesAplicado || r.costoEspecialProveedor);
+    const activeRows = bRows.filter(r => !r.isCancelled);
+    const hasPerItemCostData = activeRows.some(r => r.unitCostOriginal !== undefined || r.descuentoMartesAplicado || r.costoEspecialProveedor);
     const actualItemsCost = items.reduce((sum, it) => sum + it.subtotal, 0);
 
     let totalCostBase = actualItemsCost;
@@ -305,7 +313,7 @@ function buildOrdersFromSales(salesList) {
     let costAfterDiscount = actualItemsCost;
 
     if (hasPerItemCostData) {
-      totalCostBase = bRows.reduce((sum, r) => {
+      totalCostBase = activeRows.reduce((sum, r) => {
         if (r.isGift) return sum;
         const orig = (r.unitCostOriginal !== undefined) ? r.unitCostOriginal : r.unitCost;
         return sum + (orig * r.qty);
@@ -352,6 +360,7 @@ function buildOrdersFromSales(salesList) {
       method: "Planilla de Ventas / Proveedor",
       totalPaid: totalPaid,
       totalItems: totalItems,
+      cancelledItems: cancelledItems,
       giftItems: giftItems,
       totalCostBase: totalCostBase,
       discountAmt: discountAmt,
@@ -560,6 +569,7 @@ function renderOrdersView() {
       const tableRowsHtml = order.items.map((item, itemIdx) => {
         let statusClass = "status-facturado";
         if (item.isGift) statusClass = "status-regalo";
+        else if (item.isCancelled) statusClass = "status-cancelado";
         else if (item.status.includes("Sin Stock")) statusClass = "status-sinstock";
         else if (item.status.includes("Faltante")) statusClass = "status-faltante";
 
@@ -604,7 +614,7 @@ function renderOrdersView() {
           </div>
           <div class="order-header-right">
             <div class="order-summary-pills">
-              <span class="order-items-counter">${order.totalItems} un.${order.giftItems > 0 ? ` (${order.giftItems} regalo)` : ''}</span>
+              <span class="order-items-counter">${order.totalItems} un.${order.giftItems > 0 ? ` (${order.giftItems} regalo)` : ''}${order.cancelledItems > 0 ? ` (${order.cancelledItems} cancelados)` : ''}</span>
               <span class="order-price-val">$${totalPaid.toLocaleString("es-CL")}</span>
             </div>
             <div class="accordion-chevron-icon" title="Expandir / Contraer">

@@ -332,8 +332,21 @@ function getSupplierBatchTitle(dateStr) {
 // Resuelve de manera exacta a qué lote de proveedor pertenece cada fila de venta
 function resolveSupplierBatch(row) {
   const slug = getStatusSlug(row.estado);
-  if (slug === "pendiente" || slug === "encarrito" || slug === "faltante" || slug === "cancelado") {
+  const hasSupplierBatch = Boolean(row.fechaPedidoProveedor || row.idPedidoProveedor);
+  if (
+    slug === "pendiente" || slug === "encarrito" || slug === "faltante" ||
+    (slug === "cancelado" && !hasSupplierBatch)
+  ) {
     return { isPending: true, batchKey: "PENDIENTE", title: "PENDIENTES" };
+  }
+  if (slug === "cancelado" && row.fechaPedidoProveedor) {
+    const assignedDate = row.fechaPedidoProveedor;
+    const histMatch = HISTORICAL_SUPPLIER_BATCHES.find(b => b.key === assignedDate);
+    return {
+      isPending: false,
+      batchKey: histMatch ? histMatch.key : assignedDate,
+      title: histMatch ? histMatch.title : getSupplierBatchTitle(assignedDate)
+    };
   }
 
   // Obtener fecha de la venta en formato YYYY-MM-DD
@@ -2107,20 +2120,23 @@ function renderTable(rows) {
     const batchObj = orderedBatches[batchKey];
     const bRows = batchObj.rows;
     const bFusedRows = fusedBatchMap[batchKey] || [];
-    const bUnits = bRows.reduce((sum, r) => sum + r.qty, 0);
-    const bCost = bRows.reduce((sum, r) => sum + r.costo, 0);
-    const bSale = bRows.reduce((sum, r) => sum + r.precioVenta, 0);
+    const supplierRows = bRows.filter(r => getStatusSlug(r.estado) !== "cancelado");
+    const cancelledRows = bRows.filter(r => getStatusSlug(r.estado) === "cancelado");
+    const bUnits = supplierRows.reduce((sum, r) => sum + r.qty, 0);
+    const bCancelledUnits = cancelledRows.reduce((sum, r) => sum + r.qty, 0);
+    const bCost = supplierRows.reduce((sum, r) => sum + r.costo, 0);
+    const bSale = supplierRows.reduce((sum, r) => sum + r.precioVenta, 0);
     const bTitle = batchObj.title || getSupplierBatchTitle(batchKey);
     const isCollapsed = collapsedSupplierBatches.has(batchKey);
 
     // Cálculos de Descuento Martes (10%) y Costo de Envío ($6.000 si < meta $120.000)
-    const hasPerItemCostData = bRows.some(r => r.unitCostOriginal !== undefined || r.descuentoMartesAplicado || r.costoEspecialProveedor);
+    const hasPerItemCostData = supplierRows.some(r => r.unitCostOriginal !== undefined || r.descuentoMartesAplicado || r.costoEspecialProveedor);
     const isTuesdayDiscountActive = tuesdayBatches.has(batchKey);
     const discountPct = Number(currentBalancesConfig?.descuentoMartesPorcentaje) || 10;
     const discountAmt = (!hasPerItemCostData && isTuesdayDiscountActive) ? Math.round(bCost * (discountPct / 100)) : 0;
     const costAfterDiscount = bCost - discountAmt;
     const bOriginalCost = hasPerItemCostData
-      ? bRows.reduce((s, r) => s + (r.unitCostOriginal !== undefined ? r.unitCostOriginal * r.qty : r.costo), 0)
+      ? supplierRows.reduce((s, r) => s + (r.unitCostOriginal !== undefined ? r.unitCostOriginal * r.qty : r.costo), 0)
       : bCost;
     const bSavedAmt = hasPerItemCostData ? Math.max(0, bOriginalCost - bCost) : discountAmt;
 
@@ -2151,6 +2167,7 @@ function renderTable(rows) {
                 <span class="badge-supplier-tag badge-units">
                   ${bUnits} un.
                 </span>
+                ${bCancelledUnits > 0 ? `<span class="badge-supplier-tag badge-cancelled-units">${bCancelledUnits} cancelados</span>` : ''}
               </div>
               <div class="supplier-header-actions">
                 ${shippingFee > 0 ? `
@@ -3183,7 +3200,7 @@ function renderSupplierBatchModal(syncTuesdayFromDate = false) {
   if (cartUnitsEl) cartUnitsEl.textContent = `${cartUnits} un.`;
   if (pendingUnitsEl) pendingUnitsEl.textContent = `${pendingUnits} un.`;
   if (cancelledUnitsEl) cancelledUnitsEl.textContent = `${cancelledUnits} un.`;
-  if (btnConfirmBatch) btnConfirmBatch.disabled = totalUnits === 0;
+  if (btnConfirmBatch) btnConfirmBatch.disabled = totalUnits === 0 && cancelledUnits === 0;
 
   if (btnFinalizeText) {
     if (cartUnits > 0) {
@@ -3584,26 +3601,26 @@ document.addEventListener("click", async event => {
 const btnConfirmBatch = document.getElementById("btnConfirmSupplierBatch");
 if (btnConfirmBatch) {
   btnConfirmBatch.addEventListener("click", async () => {
-    const pendingRows = allSaleRows.filter(r =>
-      resolveSupplierBatch(r).isPending && getStatusSlug(r.estado) !== "cancelado"
-    );
+    const pendingRows = allSaleRows.filter(r => resolveSupplierBatch(r).isPending);
     if (pendingRows.length === 0) {
       const m = document.getElementById("modalSupplierBatch");
       if (m) m.hidden = true;
-      showToast("No hay unidades activas para pedir al proveedor; los cancelados no se incluyen en el pedido");
+      showToast("No hay perfumes para agregar al lote");
       return;
     }
 
-    // Identificar qué filas van al nuevo pedido (las que están en carrito)
-    let rowsToFinalize = pendingRows.filter(r => getStatusSlug(r.estado) === "encarrito");
+    const cancelledRows = pendingRows.filter(r => getStatusSlug(r.estado) === "cancelado");
+    const activePendingRows = pendingRows.filter(r => getStatusSlug(r.estado) !== "cancelado");
+    let activeRowsToFinalize = activePendingRows.filter(r => getStatusSlug(r.estado) === "encarrito");
 
     // Si no hay ninguna marcada en carrito, consultar si desea pasar todos los pendientes
-    if (rowsToFinalize.length === 0) {
-      const pendingUnits = pendingRows.reduce((sum, r) => sum + (Number(r.qty) || 1), 0);
+    if (activeRowsToFinalize.length === 0 && activePendingRows.length > 0) {
+      const pendingUnits = activePendingRows.reduce((sum, r) => sum + (Number(r.qty) || 1), 0);
       const confirmAll = confirm(`No has marcado perfumes en carrito. ¿Deseas finalizar y pasar todas las ${pendingUnits} unidades activas al nuevo Pedido Proveedor?`);
       if (!confirmAll) return;
-      rowsToFinalize = pendingRows;
+      activeRowsToFinalize = activePendingRows;
     }
+    const rowsToFinalize = [...activeRowsToFinalize, ...cancelledRows];
 
     const dateInput = document.getElementById("batchSupplierDate");
     const chosenDate = (dateInput && dateInput.value) ? dateInput.value : getLocalTodayStr();
@@ -3623,6 +3640,21 @@ if (btnConfirmBatch) {
         const key = `${r.saleId}_${r.code}_${r.size}`;
         if (seenConfirmKeys.has(key)) return;
         seenConfirmKeys.add(key);
+
+        if (getStatusSlug(r.estado) === "cancelado") {
+          r.fechaPedidoProveedor = chosenDate;
+          r.idPedidoProveedor = batchId;
+          rowUpdates.push({
+            saleId: r.saleId,
+            code: r.code,
+            size: r.size,
+            changes: {
+              fechaPedidoProveedor: chosenDate,
+              idPedidoProveedor: batchId
+            }
+          });
+          return;
+        }
 
         const eff = getEffectivePendingFinancials(r, isTuesdayChecked);
         const qty = eff.qty;
@@ -3668,18 +3700,22 @@ if (btnConfirmBatch) {
       // Limpiar overrides temporales de los ítems ya finalizados
       rowsToFinalize.forEach(r => clearPendingCustomCost(r.saleId, r.code, r.size));
 
-      // Persistir descuento martes si estaba marcado en el modal
-      if (isTuesdayChecked) {
-        tuesdayBatches.add(chosenDate);
-      } else {
-        tuesdayBatches.delete(chosenDate);
+      // Solo guardar el descuento del proveedor si el lote incluye productos activos.
+      if (activeRowsToFinalize.length > 0) {
+        if (isTuesdayChecked) {
+          tuesdayBatches.add(chosenDate);
+        } else {
+          tuesdayBatches.delete(chosenDate);
+        }
+        persistTuesdayBatches();
       }
-      persistTuesdayBatches();
 
       const m = document.getElementById("modalSupplierBatch");
       if (m) m.hidden = true;
 
-      showToast(`¡Nuevo pedido finalizado! (${rowsToFinalize.length} productos guardados en el historial en modo Pedido para el ${chosenDate}) ✓`);
+      const activeFinalizedUnits = activeRowsToFinalize.reduce((sum, r) => sum + (Number(r.qty) || 1), 0);
+      const cancelledFinalizedUnits = cancelledRows.reduce((sum, r) => sum + (Number(r.qty) || 1), 0);
+      showToast(`¡Lote finalizado! (${activeFinalizedUnits} unidades al proveedor y ${cancelledFinalizedUnits} canceladas asociadas al lote del ${chosenDate}) ✓`);
       applyFilters();
       renderAnalyticsDashboard(allSaleRows);
     } catch (err) {

@@ -427,7 +427,8 @@
 }
 
 .item-status-badge.status-faltante,
-.item-status-badge.status-sinstock {
+.item-status-badge.status-sinstock,
+.item-status-badge.status-cancelado {
   background: rgba(220, 38, 38, 0.12);
   color: #dc2626;
 }
