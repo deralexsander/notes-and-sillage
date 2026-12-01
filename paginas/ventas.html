@@ -11,7 +11,7 @@
   <meta property="og:image" content="https://notes.cl/docs/imagenes/imagenes%20promocional/logo-notes-and-sillage-hd.webp">
   <link rel="icon" type="image/x-icon" href="../docs/imagenes/imagenes promocional/favicon.ico">
   <link rel="icon" type="image/webp" href="../docs/imagenes/imagenes promocional/logo-notes-and-sillage-hd.webp">
-  <link rel="stylesheet" href="../funciones/css/ventas.css?v=20261126_separate_shipping">
+  <link rel="stylesheet" href="../funciones/css/ventas.css?v=20261201_missing_whatsapp">
   <script>
     (function() {
       try {
@@ -574,6 +574,54 @@
     </div>
   </div>
 
+  <!-- Gestión de faltantes y aviso por WhatsApp -->
+  <div id="modalMissingProduct" class="modal-overlay" hidden>
+    <div class="modal-content missing-product-modal" style="max-width: 620px; width: 95%;">
+      <div class="modal-header">
+        <div style="display: flex; align-items: center; gap: 10px;">
+          <span class="missing-product-icon"><i data-lucide="message-circle"></i></span>
+          <h3 style="margin: 0;">Consulta al cliente por WhatsApp</h3>
+        </div>
+        <button type="button" class="modal-close" data-action="close-missing-product-modal">&times;</button>
+      </div>
+      <div class="modal-body missing-product-body">
+        <div class="missing-product-summary">
+          <div><span class="missing-product-label">Perfume agotado</span><strong id="missingProductOriginal">-</strong></div>
+          <div><span class="missing-product-label">Cliente</span><strong id="missingProductClient">-</strong></div>
+        </div>
+        <div class="missing-product-alternatives">
+          <div class="missing-product-field">
+            <label for="missingProductAlternative1">Alternativa 1</label>
+            <select id="missingProductAlternative1"></select>
+            <strong id="missingProductAlternative1Price" class="missing-product-price">$0</strong>
+          </div>
+          <div class="missing-product-field">
+            <label for="missingProductAlternative2">Alternativa 2</label>
+            <select id="missingProductAlternative2"></select>
+            <strong id="missingProductAlternative2Price" class="missing-product-price">$0</strong>
+          </div>
+        </div>
+        <fieldset class="missing-product-options">
+          <legend>Respuesta del cliente</legend>
+          <label><input type="radio" name="missingProductResponse" value="alternative1"> Comprar alternativa 1</label>
+          <label><input type="radio" name="missingProductResponse" value="alternative2"> Comprar alternativa 2</label>
+          <label><input type="radio" name="missingProductResponse" value="cancel"> Cancelar el pedido</label>
+          <label><input type="radio" name="missingProductResponse" value="next"> Dejarlo para el próximo pedido</label>
+        </fieldset>
+        <p class="missing-product-note">Si el cliente no responde, el perfume seguirá marcado como <strong>Faltante</strong> para el próximo pedido.</p>
+      </div>
+      <div class="missing-product-footer">
+        <button type="button" class="btn-secondary" data-action="close-missing-product-modal">Cerrar</button>
+        <button type="button" class="btn-primary" id="btnSaveMissingProductResponse">
+          <i data-lucide="check" aria-hidden="true"></i><span>Guardar respuesta</span>
+        </button>
+        <button type="button" class="btn-primary" id="btnSendMissingProductWhatsApp">
+          <i data-lucide="message-circle" aria-hidden="true"></i><span>Enviar por WhatsApp</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
   <!-- Modal Gestión de Pago y Abonos / Cuotas -->
   <div id="modalPaymentManagement" class="modal-overlay" hidden>
     <div class="modal-content modal-payment-content" style="max-width: 440px; width: 95%;">
@@ -891,6 +939,6 @@
   <script src="../funciones/js/pedidos-data.js?v=20261108_01"></script>
   <script type="module" src="../funciones/js/firebase-config.js?v=20261120_icons_fix"></script>
   <script type="module" src="../funciones/js/settings-modal.js?v=20261120_icons_fix"></script>
-  <script type="module" src="../funciones/js/ventas.js?v=20261126_separate_shipping"></script>
+  <script type="module" src="../funciones/js/ventas.js?v=20261201_missing_whatsapp"></script>
 </body>
 </html>

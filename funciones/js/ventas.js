@@ -27,6 +27,7 @@ let catalogProducts = [];
 let modalMode = "new"; // "new" | "edit"
 let currentEditSaleId = null;
 let currentEditCode = null;
+let activeMissingProductItem = null;
 
 const isSupplierGroupingEnabled = true;
 try {
@@ -594,6 +595,246 @@ function formatWaDigits(phone) {
   if (digits.length === 8) return "569" + digits;
   return digits;
 }
+
+function getMissingAlternativePrice(product, size) {
+  if (!product) return 0;
+  return calculateItemPricing(product.code, size || "100 ml", product).unitPrice;
+}
+
+function getMissingAlternativeOptions(originalCode) {
+  const available = getAllAvailableProducts();
+  return available
+    .filter(p => String(p.code || "").trim().toUpperCase() !== String(originalCode || "").trim().toUpperCase())
+    .sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), "es"));
+}
+
+function populateMissingAlternativeSelect(select, options, originalCode, preferredIndex) {
+  if (!select) return;
+  select.innerHTML = options.map((p, index) =>
+    `<option value="${escapeAttr(p.code)}" ${index === preferredIndex ? "selected" : ""}>[${escapeAttr(p.code)}] ${escapeAttr(p.name)}</option>`
+  ).join("");
+  updateMissingAlternativePrice(select);
+}
+
+function getSelectedMissingAlternative(selectId) {
+  const select = document.getElementById(selectId);
+  if (!select) return null;
+  const code = select.value;
+  return getAllAvailableProducts().find(p => p.code === code) || null;
+}
+
+function updateMissingAlternativePrice(select) {
+  if (!select || !activeMissingProductItem) return;
+  const product = getAllAvailableProducts().find(p => p.code === select.value);
+  const price = getMissingAlternativePrice(product, activeMissingProductItem.size || "100 ml");
+  const priceEl = document.getElementById(select.id === "missingProductAlternative1" ? "missingProductAlternative1Price" : "missingProductAlternative2Price");
+  if (priceEl) priceEl.textContent = formatCLP(price);
+}
+
+function openMissingProductModal(targetItem) {
+  if (!targetItem) return;
+  activeMissingProductItem = targetItem;
+
+  const modal = document.getElementById("modalMissingProduct");
+  const originalEl = document.getElementById("missingProductOriginal");
+  const clientEl = document.getElementById("missingProductClient");
+  const firstRow = targetItem.rows[0] || {};
+
+  if (originalEl) {
+    originalEl.textContent = `[${targetItem.code}] ${targetItem.fragrance} (${targetItem.size || "100 ml"})`;
+  }
+  if (clientEl) {
+    clientEl.textContent = firstRow.clientName || "Cliente";
+  }
+
+  const alternatives = getMissingAlternativeOptions(targetItem.code);
+  populateMissingAlternativeSelect(document.getElementById("missingProductAlternative1"), alternatives, targetItem.code, 0);
+  populateMissingAlternativeSelect(document.getElementById("missingProductAlternative2"), alternatives, targetItem.code, 1);
+
+  document.querySelectorAll('input[name="missingProductResponse"]').forEach(radio => {
+    radio.checked = false;
+  });
+
+  if (modal) {
+    modal.hidden = false;
+  }
+  ensureLucideIconsReady();
+}
+
+function closeMissingProductModal() {
+  const modal = document.getElementById("modalMissingProduct");
+  if (modal) modal.hidden = true;
+  activeMissingProductItem = null;
+}
+
+function buildMissingProductMessage(targetItem, alt1, alt2) {
+  const firstRow = targetItem.rows[0] || {};
+  const rawName = String(firstRow.clientName || "").trim();
+  const firstName = rawName && rawName.toLowerCase() !== "cliente" ? rawName.split(" ")[0] : "";
+  const greeting = firstName ? `¡Hola ${firstName}!` : "¡Hola!";
+  const size = targetItem.size || "100 ml";
+  const alt1Price = getMissingAlternativePrice(alt1, size);
+  const alt2Price = getMissingAlternativePrice(alt2, size);
+
+  return `${greeting} 👋🌸
+
+Te escribimos de Notes & Sillage con mucha pena: el perfume [${targetItem.code}] ${targetItem.fragrance} (${size}) se encuentra agotado al hacer el pedido.
+
+Para que puedas elegir, tenemos estas opciones:
+1️⃣ ${alt1 ? `[${alt1.code}] ${alt1.name}` : "Primera alternativa"} (${size}) — ${formatCLP(alt1Price)}
+2️⃣ ${alt2 ? `[${alt2.code}] ${alt2.name}` : "Segunda alternativa"} (${size}) — ${formatCLP(alt2Price)}
+3️⃣ Cancelar el pedido
+4️⃣ Dejarlo para el próximo pedido
+
+Responde con 1, 2, 3 o 4. Si no recibimos respuesta, el perfume quedará automáticamente marcado como Faltante para el próximo pedido.
+
+Gracias por tu preferencia ✨`;
+}
+
+["missingProductAlternative1", "missingProductAlternative2"].forEach(id => {
+  const select = document.getElementById(id);
+  if (select) {
+    select.addEventListener("change", () => updateMissingAlternativePrice(select));
+  }
+});
+
+document.addEventListener("click", event => {
+  if (event.target.closest('[data-action="close-missing-product-modal"]')) {
+    closeMissingProductModal();
+  }
+});
+
+document.getElementById("btnSendMissingProductWhatsApp")?.addEventListener("click", async () => {
+  if (!activeMissingProductItem) return;
+  const firstRow = activeMissingProductItem.rows[0];
+  const phone = firstRow?.clientPhone || "";
+  const waDigits = formatWaDigits(phone);
+  if (!waDigits) {
+    showToast("Este pedido no tiene un teléfono de WhatsApp registrado");
+    return;
+  }
+
+  const alt1 = getSelectedMissingAlternative("missingProductAlternative1");
+  const alt2 = getSelectedMissingAlternative("missingProductAlternative2");
+  const message = buildMissingProductMessage(activeMissingProductItem, alt1, alt2);
+  const url = `https://wa.me/${waDigits}?text=${encodeURIComponent(message)}`;
+
+  const now = new Date().toISOString();
+  activeMissingProductItem.rows.forEach(r => {
+    r.avisoFaltanteEnviado = true;
+    r.fechaAvisoFaltante = now;
+  });
+
+  await updateMultipleSaleRows(activeMissingProductItem.rows.map(r => ({
+    saleId: r.saleId,
+    code: r.code,
+    size: r.size,
+    changes: {
+      estado: "Faltante",
+      avisoFaltanteEnviado: true,
+      fechaAvisoFaltante: now
+    }
+  }))).catch(console.warn);
+
+  window.open(url, "_blank", "noopener,noreferrer");
+  showToast("Consulta enviada o abierta en WhatsApp ✓");
+});
+
+document.getElementById("btnSaveMissingProductResponse")?.addEventListener("click", async () => {
+  if (!activeMissingProductItem) return;
+  const selected = document.querySelector('input[name="missingProductResponse"]:checked');
+  if (!selected) {
+    showToast("Selecciona la respuesta del cliente");
+    return;
+  }
+
+  const alt1 = getSelectedMissingAlternative("missingProductAlternative1");
+  const alt2 = getSelectedMissingAlternative("missingProductAlternative2");
+  const response = selected.value;
+  const now = new Date().toISOString();
+  let responseLabel = "Dejar para próximo pedido";
+  let nextStatus = "Faltante";
+  let chosenAlternative = null;
+
+  if (response === "alternative1") {
+    responseLabel = "Comprar alternativa 1";
+    nextStatus = "Pendiente";
+    chosenAlternative = alt1;
+  } else if (response === "alternative2") {
+    responseLabel = "Comprar alternativa 2";
+    nextStatus = "Pendiente";
+    chosenAlternative = alt2;
+  } else if (response === "cancel") {
+    responseLabel = "Pedido cancelado";
+    nextStatus = "Cancelado";
+  }
+
+  const rowUpdates = activeMissingProductItem.rows.map(r => {
+    const baseChanges = {
+      estado: nextStatus,
+      respuestaFaltante: response,
+      respuestaFaltanteTexto: responseLabel,
+      fechaRespuestaFaltante: now
+    };
+
+    if (chosenAlternative) {
+      const size = r.size || "100 ml";
+      const pricing = calculateItemPricing(chosenAlternative.code, size, chosenAlternative);
+      const originalCode = r.code;
+      r.code = chosenAlternative.code;
+      r.fragrance = chosenAlternative.name;
+      r.estado = nextStatus;
+      r.precioVenta = pricing.unitPrice * r.qty;
+      r.costo = pricing.unitCost * r.qty;
+      r.ganancia = Math.max(0, pricing.unitProfit * r.qty);
+      r.respuestaFaltante = response;
+      r.fechaRespuestaFaltante = now;
+      r.alternativaFaltanteDesde = originalCode;
+      r.alternativaFaltanteCode = chosenAlternative.code;
+      r.alternativaFaltanteName = chosenAlternative.name;
+
+      Object.assign(baseChanges, {
+        code: chosenAlternative.code,
+        name: chosenAlternative.name,
+        size,
+        unitPrice: pricing.unitPrice,
+        unitCost: pricing.unitCost,
+        unitProfit: pricing.unitProfit,
+        alternativaFaltanteCode: chosenAlternative.code,
+        alternativaFaltanteName: chosenAlternative.name,
+        alternativaFaltantePrecio: pricing.unitPrice,
+        alternativaFaltanteDesde: originalCode
+      });
+    }
+
+    return {
+      saleId: r.saleId,
+      code: chosenAlternative ? r.alternativaFaltanteDesde || r.code : r.code,
+      size: r.size,
+      changes: baseChanges
+    };
+  });
+
+  // La opción alternativa cambió el código local antes de construir la actualización.
+  // Corregimos cada clave exacta usando el código original guardado en el cambio.
+  const safeUpdates = activeMissingProductItem.rows.map((r, index) => {
+    const update = rowUpdates[index];
+    if (chosenAlternative) {
+      update.code = update.changes?.alternativaFaltanteDesde || r.code;
+    }
+    return update;
+  });
+
+  try {
+    await updateMultipleSaleRows(safeUpdates);
+    renderSupplierBatchModal(false);
+    applyFilters();
+    showToast(`Respuesta registrada: ${responseLabel} ✓`);
+    closeMissingProductModal();
+  } catch (err) {
+    alert("Error al guardar la respuesta del faltante: " + err.message);
+  }
+});
 
 // Obtener todas las líneas de pedidos recepcionados del mismo cliente
 function getCustomerReceivedOrders(targetRow) {
@@ -3012,6 +3253,12 @@ function renderSupplierBatchModal(syncTuesdayFromDate = false) {
               <i data-lucide="alert-triangle" style="width: 12px; height: 12px;"></i>
               <span>Faltante</span>
             </button>
+            ${item.isFaltante ? `
+              <button type="button" class="btn-missing-whatsapp" data-action="open-missing-product" data-key="${escapeAttr(item.key)}" title="Consultar al cliente por WhatsApp y elegir alternativas">
+                <i data-lucide="message-circle" style="width: 12px; height: 12px;"></i>
+                <span>Cliente</span>
+              </button>
+            ` : ''}
           </div>
         </div>
       `;
@@ -3235,6 +3482,16 @@ document.addEventListener("click", async event => {
       ? `${targetItem.code} marcado como Faltante ✓`
       : `${targetItem.code} vuelto a Pendiente ✓`;
     await updateBatchSummaryItemStatus(targetItem, nextStatus, msg);
+    if (nextStatus === "Faltante") {
+      openMissingProductModal(targetItem);
+    }
+  }
+
+  const missingClientBtn = event.target.closest('[data-action="open-missing-product"]');
+  if (missingClientBtn) {
+    const key = missingClientBtn.dataset.key;
+    const targetItem = activeBatchSummaryItemsMap.get(key) || getPendingSummaryItems().find(it => it.key === key);
+    if (targetItem) openMissingProductModal(targetItem);
   }
 });
 
